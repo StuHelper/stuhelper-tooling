@@ -1,4 +1,5 @@
 import { extractMessageKeys } from './message-keys.mjs';
+import { findRawScriptText } from './raw-script-text.mjs';
 export { extractMessageKeys, stripSourceComments } from './message-keys.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -20,6 +21,7 @@ export function flatten(value, prefix = '', output = Object.create(null)) {
 const pluralOrder = ['zero', 'one', 'two', 'few', 'many', 'other'];
 const pluralForms = value => value.replace(/\{\s*(['"])\|\1\s*\}/g, '\0').split('|').map(form => form.replaceAll('\0', "{'|'}"));
 const placeholders = value => [...new Set([...value.replace(/\{\s*(['"])\|\1\s*\}/g, '').matchAll(/\{\s*([\w]+)\s*\}/g)].map(match => match[1]))].sort();
+const normalizeText = (value) => value?.normalize('NFC').trim().replace(/\s+/g, ' ');
 export function validateCatalogues(catalogues, languages, exceptions = {}) {
   assert.deepEqual(Object.keys(catalogues).sort(), [...languages].sort(), 'Locale catalogues must cover every configured language');
   const pluralKeys = new Set(Object.values(catalogues).flatMap(catalogue => Object.entries(flatten(catalogue)).filter(([, value]) => pluralForms(value).length > 1).map(([key]) => key)));
@@ -38,9 +40,12 @@ export function validateCatalogues(catalogues, languages, exceptions = {}) {
       throw new Error(`Missing or extra message in ${language} (${details})`);
     }
     for (const [key, value] of Object.entries(entries)) {
-      if (language !== 'en-US' && value === english[key]) {
+      const original = language !== 'en-US' && normalizeText(value) === normalizeText(english[key]) ? 'English'
+        : language !== 'zh-CN' && normalizeText(value) === normalizeText(baseline[key]) ? 'Chinese'
+        : undefined;
+      if (original) {
         const rule = exceptions.languages?.[language]?.[key] ?? exceptions.shared?.[key];
-        assert(rule?.value === value, `Unreviewed English text: ${language}/${key}`);
+        assert(rule?.value === value, `Unreviewed ${original} text: ${language}/${key}`);
       }
       if (!pluralKeys.has(key)) {
         assert.deepEqual(placeholders(value), placeholders(baseline[key]), `Interpolation mismatch: ${language}/${key}`);
@@ -121,6 +126,9 @@ export function check(directory) {
         && !/\bfrom\s*['"](?:@vben\/locales|vue-i18n)['"]/.test(text)) continue;
     const keys = extractMessageKeys(text, { isVue: file.endsWith('.vue'), admin: admin && !sharedPackage, namespaces });
     for (const key of keys) assert(Object.hasOwn(known, key), `${path.relative(directory, file)}: Unknown message key: ${key}`);
+    const raw = findRawScriptText(text, { isVue: file.endsWith('.vue') });
+    assert(!raw.length, raw.map(({ line }) =>
+      `${path.relative(directory, file)}:${line}: User-facing text needs a locale key`).join('\n'));
   }
   for (const locale of languages) {
     assert(Intl.NumberFormat.supportedLocalesOf([locale]).length, `Number locale unavailable: ${locale}`);
@@ -129,6 +137,14 @@ export function check(directory) {
   }
   const applicationCount = admin ? appMessages : count;
   console.log(`PASS: ${languages.length} locales; application ${applicationCount} messages, shared components ${count - applicationCount}; keys, interpolation, plural forms and reviewed same-text exceptions`);
+  if (process.env.GITHUB_STEP_SUMMARY && path.resolve(directory) === process.cwd()) {
+    const rows = languages.map(language => `| ${language} | ${applicationCount} | ${count - applicationCount} | 100% |`);
+    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+      '', `### ${admin ? 'Admin' : 'Web'} i18n catalogue coverage`, '',
+      '| Locale | Application keys | Shared keys | Structural coverage |',
+      '| --- | ---: | ---: | ---: |', ...rows, '',
+    ].join('\n'));
+  }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { check(process.cwd()); }
