@@ -59,10 +59,6 @@ function inspectSource(source, isVue) {
   return { cleaned: pieces.join(''), keys };
 }
 
-export function stripSourceComments(source, isVue = false) {
-  return inspectSource(source, isVue).cleaned;
-}
-
 const defaultNamespaces = new Set(['page', 'common', 'authentication', 'preferences', 'ui', 'profile']);
 
 export function extractMessageKeys(source, { isVue = false, admin = false, namespaces = defaultNamespaces } = {}) {

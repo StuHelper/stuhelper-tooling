@@ -25,6 +25,23 @@ test('checks Vue script blocks using their location in the full component', () =
   assert.deepEqual(findRawScriptText(source, { isVue: true }), [{ line: 3, value: 'Reload the page' }]);
 });
 
+test('recognizes direct presentation text across supported writing systems', () => {
+  const text = [
+    "message.info('Повторить')",
+    "Modal.confirm({ title: 'إعادة المحاولة' })",
+    "notification.open({ content: '다시 시도' })",
+    "window.alert('やり直す')",
+    "message.info('…')",
+    "message.info('123')",
+  ].join('\n');
+  assert.deepEqual(findRawScriptText(text), [
+    { line: 1, value: 'Повторить' },
+    { line: 2, value: 'إعادة المحاولة' },
+    { line: 3, value: '다시 시도' },
+    { line: 4, value: 'やり直す' },
+  ]);
+});
+
 test('requires a reviewed exception for Chinese-source text copied into another locale', () => {
   const catalogues = {
     'zh-CN': { action: '保存' },

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { stringify as stringifyYaml } from 'yaml';
-import { check, extractMessageKeys, stripSourceComments, validateCatalogues } from './check-i18n.mjs';
+import { check, extractMessageKeys, validateCatalogues } from './check-i18n.mjs';
 
 test('missing translations, blank text and changed interpolation fail', () => {
   const messages = { 'zh-CN': { welcome: '你好，{name}' }, 'en-US': { welcome: 'Hello, {name}' } };
@@ -74,7 +74,6 @@ const api = 'https://stuhelper.example/api'; // t('comment.afterUrl')
 const dynamic = (kind: string) => \`\${t(\`dynamic.\${kind}\`)} · \${t(\`script.staticTemplate\`)}\`;
 </script>
 `;
-  assert.ok(!stripSourceComments(vueSource, true).includes('comment.'));
   assert.deepEqual(
     extractMessageKeys(vueSource, { isVue: true }),
     ['plain.single', 'plain.double', 'plain.template', 'script.staticTemplate', 'rich.static', 'rich.bound', 'directive.string', 'directive.object'],
