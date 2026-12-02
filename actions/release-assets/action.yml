@@ -4,24 +4,12 @@ inputs:
   application:
     description: Application name
     default: ''
-  version:
-    description: Release tag
-    default: ''
-  source-checked-out:
-    description: Use the source tag already checked out by the release workflow
-    default: 'false'
   modules-read-token:
     description: Private module read token
     default: ''
 runs:
   using: composite
   steps:
-    - uses: actions/checkout@v7.0.1
-      if: inputs.source-checked-out != 'true'
-      with:
-        ref: ${{ inputs.version }}
-        fetch-depth: 0
-        persist-credentials: false
     - name: Verify source tag
       shell: bash
       run: |
@@ -53,6 +41,9 @@ runs:
         output="$RUNNER_TEMP/release-output"
         payload="$RUNNER_TEMP/release-payload"
         mkdir "$output" "$payload"
+        revision=$(git rev-parse HEAD)
+        export SOURCE_DATE_EPOCH
+        SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$revision")
         case "$APPLICATION" in
           backend)
             for directory in cmd/*; do
@@ -65,7 +56,7 @@ runs:
             ;;
           campus-adapters)
             python3 scripts/prepare-oracle-driver.py
-            expected="$VERSION@$(git rev-parse HEAD)"
+            expected="$VERSION@$revision"
             bash scripts/build-oracle-sync.sh "$payload/stuhelper-oracle-sync" "$expected"
             "$payload/stuhelper-oracle-sync" --mode=version |
               jq -se --arg expected "$expected" 'length == 1 and .[0].source_version == $expected' > /dev/null
@@ -82,16 +73,25 @@ runs:
         esac
         archive="stuhelper-$APPLICATION-$VERSION-linux-amd64.tar.gz"
         if [[ "$APPLICATION" =~ ^(web|admin)$ ]]; then archive="stuhelper-$APPLICATION-$VERSION.tar.gz"; fi
-        tar -czf "$output/$archive" -C "$payload" .
+        LC_ALL=C tar --sort=name --format=gnu --mtime="@$SOURCE_DATE_EPOCH" \
+          --owner=0 --group=0 --numeric-owner --mode='a=rX,u+w' -cf - -C "$payload" . |
+          gzip -n > "$output/$archive"
         cp LICENSE "$output/LICENSE"
         {
-          echo "Source: $GITHUB_REPOSITORY@$VERSION ($(git rev-parse HEAD))"
-          echo "Build: CI $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          echo "Source: $GITHUB_REPOSITORY@$VERSION ($revision)"
           echo "Node: $(node --version); pnpm: $(pnpm --version)"
           if [[ "$APPLICATION" =~ ^(backend|campus-adapters)$ ]]; then go version; fi
           echo "Target: linux/amd64; GOWORK=off; CGO_ENABLED=0 (Go builds)"
         } > "$output/BUILD-INFO.txt"
-        (cd "$output" && sha256sum "$archive" LICENSE BUILD-INFO.txt > SHA256SUMS)
+        files=("$archive" LICENSE BUILD-INFO.txt)
+        if [[ "$APPLICATION" == backend ]]; then
+          test -s THIRD-PARTY-NOTICES.txt
+          test "$(stat -c %s THIRD-PARTY-NOTICES.txt)" -le 65536
+          cp THIRD-PARTY-NOTICES.txt "$output/THIRD-PARTY-NOTICES.txt"
+          (cd "$output" && sha256sum THIRD-PARTY-NOTICES.txt > SHA256SUMS.third-party)
+          files+=(THIRD-PARTY-NOTICES.txt SHA256SUMS.third-party)
+        fi
+        (cd "$output" && sha256sum -- "${files[@]}" > SHA256SUMS)
         for file in "$output"/*; do test "$(stat -c %s "$file")" -lt 2147483648; done
     - name: Remove temporary credential helper
       if: always()

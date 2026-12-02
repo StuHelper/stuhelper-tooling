@@ -13,8 +13,10 @@ function fixture(t) {
   t.after(() => fs.rmSync(root, { recursive: true }));
   const output = path.join(root, 'release-output');
   fs.mkdirSync(output);
-  for (const name of ['stuhelper-backend-v1.2.3-linux-amd64.tar.gz', 'BUILD-INFO.txt', 'LICENSE']) fs.writeFileSync(path.join(output, name), name);
-  fs.writeFileSync(path.join(output, 'SHA256SUMS'), execFileSync('sha256sum', ['stuhelper-backend-v1.2.3-linux-amd64.tar.gz', 'LICENSE', 'BUILD-INFO.txt'], { cwd: output }));
+  const payload = ['stuhelper-backend-v1.2.3-linux-amd64.tar.gz', 'LICENSE', 'BUILD-INFO.txt', 'THIRD-PARTY-NOTICES.txt'];
+  for (const name of payload) fs.writeFileSync(path.join(output, name), name);
+  fs.writeFileSync(path.join(output, 'SHA256SUMS.third-party'), execFileSync('sha256sum', ['THIRD-PARTY-NOTICES.txt'], { cwd: output }));
+  fs.writeFileSync(path.join(output, 'SHA256SUMS'), execFileSync('sha256sum', [...payload, 'SHA256SUMS.third-party'], { cwd: output }));
   // Only the fixture directory represents remote state. No GitHub client is called.
   fs.writeFileSync(path.join(root, 'gh'), `#!/usr/bin/env python3
 import sys, os, json, shutil
@@ -71,7 +73,7 @@ test('interrupted draft resumes, verifies bytes and publishes the complete set o
     const r = run();
     assert.equal(r.status, 0, r.stderr);
     assert.equal(fs.readFileSync(path.join(root, 'state'), 'utf8'), 'public');
-    assert.equal(fs.readdirSync(path.join(root, 'assets')).length, 4);
+    assert.deepEqual(fs.readdirSync(path.join(root, 'assets')), fs.readdirSync(path.join(root, 'release-output')));
   }
   fs.writeFileSync(path.join(root, 'assets/LICENSE'), 'different');
   assert.notEqual(run().status, 0);
