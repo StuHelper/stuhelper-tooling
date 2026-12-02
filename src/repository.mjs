@@ -16,14 +16,16 @@ export function privateMaterialErrors(file) {
 }
 
 const privateKeyHeader = /^-----BEGIN (?:(?:[A-Z0-9]+ )*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[ \t]*\r?$/m;
+const configurationFile = /\.(?:json|ya?ml)$/i;
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export function checkSource(file, source, executable = false) {
   const errors = privateMaterialErrors(file);
   if (errors.length) return errors;
   if (privateKeyHeader.test(source)) return [`${file}: private key material`];
   try {
-    if (file.endsWith('.json')) JSON.parse(source);
-    if (/\.ya?ml$/.test(file)) {
+    if (/\.json$/i.test(file)) JSON.parse(source);
+    else if (configurationFile.test(file)) {
       const doc = parseDocument(source, { merge: true, logLevel: 'silent' });
       if (doc.errors.length) throw new Error(doc.errors.map(error => error.message).join('; '));
     }
@@ -36,7 +38,7 @@ export function checkSource(file, source, executable = false) {
     const hint = entry ? 'add a shebang to this entry point' : `add a shebang or run: git update-index --chmod=-x ${file}`;
     errors.push(`${file}: executable script needs a shebang (${hint})`);
   }
-  if (executable && /\.(?:go|ts|json|md|markdown|ya?ml)$/.test(file)) errors.push(`${file}: ordinary source must not be executable`);
+  if (executable && /\.(?:go|ts|json|md|markdown|ya?ml)$/i.test(file)) errors.push(`${file}: ordinary source must not be executable`);
   return errors;
 }
 
@@ -45,11 +47,15 @@ export function checkSource(file, source, executable = false) {
 export function checkFile(file, location, executable) {
   const named = privateMaterialErrors(file);
   if (named.length) return named;
-  const binaryErrors = () => executable && /\.(?:go|ts|json|md|markdown|ya?ml|mjs|js|py|sh)$/.test(file)
+  const binaryErrors = () => executable && /\.(?:go|ts|md|markdown|mjs|js|py|sh)$/.test(file)
     ? [`${file}: ordinary source must not be executable`] : [];
-  if (/\.(?:json|ya?ml)$/.test(file)) {
+  if (configurationFile.test(file)) {
     const data = fs.readFileSync(location);
-    return data.includes(0) ? binaryErrors() : checkSource(file, data.toString('utf8'), executable);
+    const encodingError = `${file}: configuration must use UTF-8 text without NUL bytes`;
+    if (data.includes(0)) return [encodingError];
+    let source;
+    try { source = utf8.decode(data); } catch { return [encodingError]; }
+    return checkSource(file, source, executable);
   }
   const fd = fs.openSync(location, 'r');
   const buffer = Buffer.allocUnsafe(65536);

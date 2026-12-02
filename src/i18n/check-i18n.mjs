@@ -1,6 +1,6 @@
 import { extractMessageKeys } from './message-keys.mjs';
 import { findRawScriptText } from './raw-script-text.mjs';
-export { extractMessageKeys, stripSourceComments } from './message-keys.mjs';
+export { extractMessageKeys } from './message-keys.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

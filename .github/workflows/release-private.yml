@@ -60,9 +60,7 @@ jobs:
           sparse-checkout: /actions/release-assets/
       - uses: ./.stuhelper-release-tools/actions/release-assets
         with:
-          source-checked-out: 'true'
           application: ${{ inputs.application }}
-          version: ${{ inputs.version }}
           modules-read-token: ${{ secrets.modules-read-token }}
       - uses: actions/upload-artifact@v7.0.2
         id: artifact
@@ -72,6 +70,17 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+      - name: Record release build checksums
+        env:
+          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.artifact.outputs.artifact-digest }}
+        run: |
+          {
+            printf 'Artifact ID `%s`, SHA-256 `%s`\n\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
+            printf '```text\n'
+            cat "$RUNNER_TEMP/release-output/SHA256SUMS"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
   publish:
     name: Publish release assets
     needs: build

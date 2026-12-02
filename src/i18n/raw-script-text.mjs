@@ -7,7 +7,7 @@ const messageServices = new Set(['message', 'notification', 'toast', 'Modal', 'd
 const displayedProperties = new Set(['alt', 'aria-label', 'content', 'description', 'label', 'message',
   'okText', 'cancelText', 'placeholder', 'title', 'tooltip']);
 const renderCalls = new Set(['h', 'createVNode']);
-const isText = text => /[A-Za-z]{2}|\p{Script=Han}/u.test(text);
+const isText = text => /\p{L}/u.test(text);
 
 function identifier(node) {
   if (node?.type === 'Identifier') return node.name;
