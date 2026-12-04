@@ -75,7 +75,11 @@ runs:
               repository=$(pwd -P)
               source=$(mktemp -d "$RUNNER_TEMP/release-campus-source.XXXXXX")
               git worktree add --quiet --detach "$source" "$revision" || { rmdir "$source"; exit 1; }
-              trap 'cd "$repository" && git worktree remove --force "$source"' EXIT
+              clean_source() {
+                find "$source" -type d ! -writable -exec chmod u+w {} +
+                git -C "$repository" worktree remove --force "$source"
+              }
+              trap clean_source EXIT
               cd "$source"
               python3 scripts/prepare-oracle-driver.py
               expected="$VERSION@$revision"
