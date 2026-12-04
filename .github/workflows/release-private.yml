@@ -9,6 +9,10 @@ on:
         description: Existing annotated tag on main
         required: true
         type: string
+    outputs:
+      publish-assets:
+        description: Whether this tag requests GitHub Release attachments
+        value: ${{ jobs.build.outputs.publish-assets }}
     secrets:
       modules-read-token:
         required: false
@@ -32,6 +36,7 @@ jobs:
       LEFTHOOK: '0'
     outputs:
       artifact-id: ${{ steps.artifact.outputs.artifact-id }}
+      publish-assets: ${{ steps.build.outputs.publish-assets }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -59,6 +64,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: /actions/release-assets/
       - uses: ./.stuhelper-release-tools/actions/release-assets
+        id: build
         with:
           application: ${{ inputs.application }}
           modules-read-token: ${{ secrets.modules-read-token }}
@@ -84,6 +90,7 @@ jobs:
   publish:
     name: Publish release assets
     needs: build
+    if: needs.build.outputs.publish-assets == 'true'
     environment: release
     permissions:
       contents: write
