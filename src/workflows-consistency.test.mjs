@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import YAML from 'yaml';
@@ -23,14 +23,7 @@ test('shared workflows pin consistent actions/setup version tags and forbid SHA 
   const pinnedTag = setupRefs[0];
   assert.match(pinnedTag, /^v\d+\.\d+\.\d+$/);
 
-  let currentTagReleased = false;
-  try {
-    execFileSync('git', ['-C', root, 'rev-parse', '--verify', `refs/tags/v${pkg.version}`], { stdio: 'ignore' });
-    currentTagReleased = true;
-  } catch { /* Unreleased candidate version prior to tag creation. */ }
-  if (currentTagReleased) {
-    assert.equal(pinnedTag, `v${pkg.version}`, `Workflows must use released tag v${pkg.version}`);
-  }
+  assert.equal(pinnedTag, `v${pkg.version}`, `Workflows must pin the matching release tag v${pkg.version}`);
 
   const testWorkflow = readWorkflow('test.yml');
   assert.ok(testWorkflow.jobs.check.steps.some(step => step.uses === './actions/setup'));
