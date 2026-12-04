@@ -32,7 +32,7 @@ runs:
         publish_assets=true
         if grep -Fxq 'Release-Assets: actions-only' <<< "$message"; then publish_assets=false; fi
         printf 'publish-assets=%s\n' "$publish_assets" >> "$GITHUB_OUTPUT"
-    - uses: StuHelper/stuhelper-tooling/actions/setup@v0.1.16
+    - uses: StuHelper/stuhelper-tooling/actions/setup@v0.1.17
       with:
         go-version-file: ${{ (inputs.application == 'backend' || inputs.application == 'campus-adapters') && '.go-version' || '' }}
     - name: Download private Go dependencies
@@ -71,14 +71,22 @@ runs:
             [[ -f "$payload/stuhelper-backend" && -s "$payload/stuhelper-backend" && -x "$payload/stuhelper-backend" ]] || { echo "Missing backend executable" >&2; exit 1; }
             ;;
           campus-adapters)
-            python3 scripts/prepare-oracle-driver.py
-            expected="$VERSION@$revision"
-            bash scripts/build-oracle-sync.sh "$payload/stuhelper-oracle-sync" "$expected"
-            "$payload/stuhelper-oracle-sync" --mode=version |
-              jq -se --arg expected "$expected" 'length == 1 and .[0].source_version == $expected' > /dev/null
-            if test "$publish_assets" = false; then
-              cp scripts/buaa_teacher_sites.py scripts/buaa_teacher_lean.py scripts/teacher-portrait-exclusions.txt "$payload/"
-            fi
+            (
+              repository=$(pwd -P)
+              source=$(mktemp -d "$RUNNER_TEMP/release-campus-source.XXXXXX")
+              git worktree add --quiet --detach "$source" "$revision" || { rmdir "$source"; exit 1; }
+              trap 'cd "$repository" && git worktree remove --force "$source"' EXIT
+              cd "$source"
+              python3 scripts/prepare-oracle-driver.py
+              expected="$VERSION@$revision"
+              bash scripts/build-oracle-sync.sh "$payload/stuhelper-oracle-sync" "$expected"
+              "$payload/stuhelper-oracle-sync" --mode=version |
+                jq -se --arg expected "$expected" 'length == 1 and .[0].source_version == $expected' > /dev/null
+              test -x "$payload/school-project"
+              if test "$publish_assets" = false; then
+                cp scripts/buaa_teacher_sites.py scripts/buaa_teacher_lean.py scripts/teacher-portrait-exclusions.txt "$payload/"
+              fi
+            )
             ;;
           web|admin)
             pnpm install --frozen-lockfile
