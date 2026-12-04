@@ -6,6 +6,8 @@ import { parse as parseYaml } from 'yaml';
 
 const posix = value => value.split(path.sep).join('/');
 const sha256Hex = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
+const sha256Pattern = /^[0-9a-f]{64}$/;
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function inside(root, target) {
   const relative = path.relative(root, target);
@@ -13,10 +15,15 @@ function inside(root, target) {
 }
 
 function safeRelativePath(root, candidate) {
-  if (typeof candidate !== 'string' || !candidate.trim() || path.isAbsolute(candidate) || candidate.split('/').includes('..')) return false;
+  if (!snapshotPath(candidate)) return false;
   const resolved = path.resolve(root, candidate);
   if (!inside(root, resolved)) return false;
   return !fs.existsSync(resolved) || inside(root, fs.realpathSync(resolved));
+}
+
+function snapshotPath(candidate) {
+  if (typeof candidate !== 'string' || !candidate.trim() || candidate === '.' || /[\\\0]/.test(candidate)) return false;
+  return !path.isAbsolute(candidate) && !candidate.split('/').includes('..') && path.posix.normalize(candidate) === candidate;
 }
 
 function listFiles(root, env = process.env) {
@@ -57,6 +64,49 @@ function findCompanionContract(root, sourceFile) {
   return null;
 }
 
+function checkSnapshotDigest(root, sourceFile, localPath, expected) {
+  if (typeof localPath !== 'string') return `${sourceFile}: snapshot path must be a string`;
+  if (!safeRelativePath(root, localPath)) return `${sourceFile}: invalid local path "${localPath}"`;
+  if (!fs.statSync(path.join(root, localPath), { throwIfNoEntry: false })?.isFile()) {
+    return `${sourceFile}: missing snapshot file "${localPath}"`;
+  }
+  if (typeof expected !== 'string' || !sha256Pattern.test(expected)) {
+    return `${sourceFile}: SHA-256 digest for "${localPath}" must be a 64-character lowercase hex string`;
+  }
+  const actual = sha256Hex(fs.readFileSync(path.join(root, localPath)));
+  if (actual !== expected) {
+    return `${sourceFile}: ${localPath} SHA-256 mismatch (expected ${expected}, got ${actual}); regenerate instead of editing manually`;
+  }
+}
+
+function checkSnapshotMap(root, sourceFile, files, digests) {
+  if (!isObject(files) || !Object.keys(files).length) {
+    return [`${sourceFile}: files must be a non-empty object mapping provider paths to local paths`];
+  }
+  if (!isObject(digests)) return [`${sourceFile}: sha256 must map every path declared in files`];
+  const errors = [];
+  const localPaths = new Set();
+  for (const [providerPath, localPath] of Object.entries(files)) {
+    if (!snapshotPath(providerPath)) {
+      errors.push(`${sourceFile}: invalid provider path "${providerPath}"`);
+    }
+    if (typeof localPath !== 'string') {
+      errors.push(`${sourceFile}: files["${providerPath}"] must be a relative local path`);
+      continue;
+    }
+    if (localPaths.has(localPath)) errors.push(`${sourceFile}: repeated snapshot file "${localPath}"`);
+    localPaths.add(localPath);
+    const error = Object.hasOwn(digests, localPath)
+      ? checkSnapshotDigest(root, sourceFile, localPath, digests[localPath])
+      : `${sourceFile}: missing SHA-256 digest for "${localPath}"`;
+    if (error) errors.push(error);
+  }
+  for (const file of Object.keys(digests)) {
+    if (!localPaths.has(file)) errors.push(`${sourceFile}: unexpected SHA-256 digest for "${file}"`);
+  }
+  return errors;
+}
+
 function verifySourceManifest(root, sourceFile) {
   const errors = [];
   let record;
@@ -65,7 +115,7 @@ function verifySourceManifest(root, sourceFile) {
   } catch (error) {
     return [`${sourceFile}: invalid JSON (${error.message})`];
   }
-  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+  if (!isObject(record)) {
     return [`${sourceFile}: contract source manifest must be a JSON object`];
   }
 
@@ -79,89 +129,28 @@ function verifySourceManifest(root, sourceFile) {
     }
   }
 
-  if ('files' in record) {
-    if (!record.files || typeof record.files !== 'object' || Array.isArray(record.files) || !Object.keys(record.files).length) {
-      errors.push(`${sourceFile}: files must be a non-empty object mapping provider paths to local paths`);
-    } else {
-      for (const [providerPath, localPath] of Object.entries(record.files)) {
-        if (typeof providerPath !== 'string' || !providerPath.trim() || path.isAbsolute(providerPath) || providerPath.split('/').includes('..')) {
-          errors.push(`${sourceFile}: invalid provider path "${providerPath}"`);
-        }
-        if (!safeRelativePath(root, localPath)) {
-          errors.push(`${sourceFile}: invalid local path "${localPath}"`);
-        } else if (!fs.existsSync(path.join(root, localPath))) {
-          errors.push(`${sourceFile}: missing snapshot file "${localPath}"`);
-        }
-      }
-    }
-  }
-
   for (const [key, value] of Object.entries(record)) {
     if (!key.endsWith('_sha256')) continue;
-    if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) {
+    if (typeof value !== 'string' || !sha256Pattern.test(value)) {
       errors.push(`${sourceFile}: ${key} must be a 64-character lowercase SHA-256 hex string`);
     }
   }
 
   const companion = findCompanionContract(root, sourceFile);
-  if (typeof record.sha256 === 'object' && record.sha256 !== null && !Array.isArray(record.sha256)) {
-    const entries = Object.entries(record.sha256);
-    if (!entries.length) errors.push(`${sourceFile}: sha256 map must not be empty`);
-    for (const [localPath, expected] of entries) {
-      if (typeof expected !== 'string' || !/^[0-9a-f]{64}$/.test(expected)) {
-        errors.push(`${sourceFile}: sha256["${localPath}"] must be a 64-character SHA-256 hex string`);
-        continue;
-      }
-      if (!safeRelativePath(root, localPath) || !fs.existsSync(path.join(root, localPath))) {
-        errors.push(`${sourceFile}: missing file for sha256["${localPath}"]`);
-        continue;
-      }
-      const actual = sha256Hex(fs.readFileSync(path.join(root, localPath)));
-      if (actual !== expected) {
-        errors.push(`${sourceFile}: ${localPath} SHA-256 mismatch (expected ${expected}, got ${actual}); regenerate instead of editing manually`);
-      }
-    }
-  } else if (typeof record.sha256 === 'string') {
-    if (!/^[0-9a-f]{64}$/.test(record.sha256)) {
-      errors.push(`${sourceFile}: sha256 must be a 64-character lowercase SHA-256 hex string`);
+  if ('files' in record) {
+    errors.push(...checkSnapshotMap(root, sourceFile, record.files, record.sha256));
+  } else {
+    const target = 'path' in record ? record.path : companion;
+    if (target === null) {
+      errors.push(`${sourceFile}: missing contract snapshot for SHA-256`);
     } else {
-      const target = typeof record.path === 'string' && safeRelativePath(root, record.path) ? record.path : companion;
-      if (typeof record.path === 'string' && (!safeRelativePath(root, record.path) || !fs.existsSync(path.join(root, record.path)))) {
-        errors.push(`${sourceFile}: missing contract file "${record.path}"`);
-      } else if (!target || !safeRelativePath(root, target) || !fs.statSync(path.join(root, target), { throwIfNoEntry: false })?.isFile()) {
-        errors.push(`${sourceFile}: missing contract snapshot for sha256`);
-      } else {
-        const actual = sha256Hex(fs.readFileSync(path.join(root, target)));
-        if (actual !== record.sha256) {
-          errors.push(`${sourceFile}: ${target} SHA-256 mismatch (expected ${record.sha256}, got ${actual})`);
-        }
-      }
-    }
-  } else if (typeof record.contract_sha256 === 'string' && /^[0-9a-f]{64}$/.test(record.contract_sha256)) {
-    if (!companion || !safeRelativePath(root, companion) || !fs.statSync(path.join(root, companion))?.isFile()) {
-      errors.push(`${sourceFile}: missing contract snapshot for contract_sha256`);
-      return errors;
-    }
-    const actual = sha256Hex(fs.readFileSync(path.join(root, companion)));
-    if (actual !== record.contract_sha256) {
-      errors.push(`${sourceFile}: ${companion} SHA-256 mismatch (expected ${record.contract_sha256}, got ${actual})`);
-    }
-  } else if (!('contract_sha256' in record)) {
-    errors.push(`${sourceFile}: missing sha256 digest`);
-  }
-
-  if (typeof record.browser_sha256 === 'string' && /^[0-9a-f]{64}$/.test(record.browser_sha256) && typeof record.files?.['sdk/browser.ts'] === 'string') {
-    const browserFile = record.files['sdk/browser.ts'];
-    if (safeRelativePath(root, browserFile) && fs.existsSync(path.join(root, browserFile))) {
-      const actual = sha256Hex(fs.readFileSync(path.join(root, browserFile)));
-      if (actual !== record.browser_sha256) {
-        errors.push(`${sourceFile}: ${browserFile} SHA-256 mismatch (expected ${record.browser_sha256}, got ${actual})`);
-      }
+      const error = checkSnapshotDigest(root, sourceFile, target, record.sha256);
+      if (error) errors.push(error);
     }
   }
 
   const declaredVersion = typeof record.version === 'string' ? record.version : (typeof record.contract_version === 'string' ? record.contract_version : null);
-  if (declaredVersion && companion) {
+  if (declaredVersion && companion && safeRelativePath(root, companion)) {
     try {
       const spec = parseYaml(fs.readFileSync(path.join(root, companion), 'utf8'));
       if (spec?.info?.version && spec.info.version !== declaredVersion) {

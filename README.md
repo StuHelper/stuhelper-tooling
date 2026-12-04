@@ -6,7 +6,7 @@
 
 ## 版本与引用
 
-最新正式发行是 [v0.1.12](https://github.com/StuHelper/stuhelper-tooling/releases/tag/v0.1.12)。StuHelper v0.1.31 的根仓固定使用工具包 v0.1.11，各业务仓库的实际引用见各自的锁文件和工作流。[发行组合的工具链清单](https://github.com/StuHelper/stuhelper/blob/v0.1.31/architecture/toolchains.yaml)
+工具包以带注释的 Git 标签发行。每个新标签与 `package.json` 的版本一致。各业务仓库的实际引用见各自的锁文件和工作流。 [工具包发行页](https://github.com/StuHelper/stuhelper-tooling/releases) · [根仓工具链清单](https://github.com/StuHelper/stuhelper/blob/develop/architecture/toolchains.yaml)
 
 消费者通过明确的 Git tag 安装 `@stuhelper/engineering-tools`，并为复用的 Actions 与工作流固定版本 tag。升级时核对仓库的依赖声明、锁文件与工作流引用。
 
@@ -63,7 +63,13 @@ develop 的 Go 检查工作流接受 `postgres` 参数，并由 `actions/reposit
 
 调用方按仓库可见性选择 `release.yml` 或 `release-private.yml`。工作流按自身源码提交检出构建 action。打包前核验 backend 可执行文件、Web 与 Admin 的非空页面入口和校园同步工具的唯一版本记录。
 
-构建作业以只读权限生成发行文件，上传保留 1 天的 Actions artifact。发布作业按 artifact ID 下载，核对清单与校验和，使用 release 环境的写权限上传草稿。附件重新下载并核验通过后公开。
+构建作业以只读权限生成发行文件并上传 Actions artifact，保留 1 天。构建摘要记录 artifact ID、SHA-256 和附件清单。发布作业按 ID 下载制品，使用 release 环境的写权限上传草稿，重新下载并核验全部附件后公开。
+
+在 tag 注释中另起一行写 `Release-Assets: actions-only`，制品直接通过 Actions artifact 交付，GitHub Release 的上传步骤跳过。调用方的额外附件作业使用共享工作流的 `publish-assets` 输出判断是否运行。
+
+此模式的 Admin 制品按 `/admin/` 构建并核对静态资源路径。校园适配器归档同时包含教师目录工具。
+
+同一提交与工具链重建时，归档采用提交时间、固定顺序和权限。Backend 的第三方许可和独立摘要随同其他附件校验。重跑发布可沿用已下载的同名附件，附件字节不一致时发布停止。
 
 重试复用内容相同的附件，遇到内容不同的同名附件时停止发行。已公开版本只执行附件核验。
 

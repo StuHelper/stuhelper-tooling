@@ -9,6 +9,10 @@ on:
         description: Existing annotated tag on main
         required: true
         type: string
+    outputs:
+      publish-assets:
+        description: Whether this tag requests GitHub Release attachments
+        value: ${{ jobs.build.outputs.publish-assets }}
 permissions:
   contents: read
 jobs:
@@ -27,6 +31,7 @@ jobs:
       LEFTHOOK: '0'
     outputs:
       artifact-id: ${{ steps.artifact.outputs.artifact-id }}
+      publish-assets: ${{ steps.build.outputs.publish-assets }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -54,10 +59,9 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: /actions/release-assets/
       - uses: ./.stuhelper-release-tools/actions/release-assets
+        id: build
         with:
-          source-checked-out: 'true'
           application: ${{ inputs.application }}
-          version: ${{ inputs.version }}
       - uses: actions/upload-artifact@v7.0.2
         id: artifact
         with:
@@ -66,9 +70,21 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+      - name: Record release build checksums
+        env:
+          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.artifact.outputs.artifact-digest }}
+        run: |
+          {
+            printf 'Artifact ID `%s`, SHA-256 `%s`\n\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
+            printf '```text\n'
+            cat "$RUNNER_TEMP/release-output/SHA256SUMS"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
   publish:
     name: Publish release assets
     needs: build
+    if: needs.build.outputs.publish-assets == 'true'
     environment: release
     permissions:
       contents: write

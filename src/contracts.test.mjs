@@ -61,6 +61,10 @@ test('contracts checker verifies source manifests, SHA-256 digests and OpenAPI v
       repository: 'StuHelper/stuhelper-catalog',
       revision: 'a'.repeat(40),
       version: '0.8.0',
+      files: {
+        'contracts/catalog.openapi.json': 'contracts/catalog.openapi.json',
+        'sdk/catalog.gen.ts': 'src/api/catalog.gen.ts',
+      },
       sha256: { 'contracts/catalog.openapi.json': sha256(bumpedSpec), 'src/api/catalog.gen.ts': sha256(sdk) },
     }),
   );
@@ -120,6 +124,29 @@ test('scalar contract digests require a companion snapshot', t => {
     fs.writeFileSync(path.join(root, 'contracts/api.source.json'), JSON.stringify({revision: 'a'.repeat(40), [key]: sha256('spec')}));
     assert.match(checkContracts(root).join('\n'), /missing.*contract/i);
   }
+});
+
+test('source manifest binds exactly one digest to every declared snapshot', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stuhelper-digest-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'contracts'));
+  const contract = 'contracts/search.openapi.json';
+  const cases = 'contracts/cases.json';
+  const unrelated = 'contracts/other.json';
+  const contents = { [contract]: '{}', [cases]: '[]', [unrelated]: '{ "ignored": true }' };
+  for (const [file, data] of Object.entries(contents)) fs.writeFileSync(path.join(root, file), data);
+  const files = { [contract]: contract, 'tests/cases.json': cases };
+  const digests = Object.fromEntries(Object.entries(contents).map(([file, data]) => [file, sha256(data)]));
+  const check = sha256 => {
+    fs.writeFileSync(path.join(root, 'contracts/search.source.json'), JSON.stringify({ revision: 'a'.repeat(40), files, sha256 }));
+    return checkContracts(root).join('\n');
+  };
+  assert.equal(check({ [contract]: digests[contract], [cases]: digests[cases] }), '');
+  assert.match(check({ [contract]: digests[contract] }), /missing SHA-256 digest for "contracts\/cases.json"/);
+  const wrongFile = check({ [contract]: digests[contract], [unrelated]: digests[unrelated] });
+  assert.match(wrongFile, /missing SHA-256 digest for "contracts\/cases.json"/);
+  assert.match(wrongFile, /unexpected SHA-256 digest for "contracts\/other.json"/);
+  assert.match(check(digests[contract]), /sha256 must map every path declared in files/);
 });
 
 test('Vue lint visits template elements and script literals', async () => {

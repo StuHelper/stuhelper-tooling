@@ -1,5 +1,5 @@
 name: Publish verified release files
-description: Upload the four verified release files from the build job
+description: Upload verified release files from the build job
 runs:
   using: composite
   steps:
@@ -14,12 +14,17 @@ runs:
         archive="stuhelper-$APPLICATION-$VERSION-linux-amd64.tar.gz"
         if [[ "$APPLICATION" =~ ^(web|admin)$ ]]; then archive="stuhelper-$APPLICATION-$VERSION.tar.gz"; fi
         output="$RUNNER_TEMP/release-output"
+        contents=("$archive" LICENSE BUILD-INFO.txt)
+        if [[ "$APPLICATION" == backend ]]; then
+          contents+=(THIRD-PARTY-NOTICES.txt SHA256SUMS.third-party)
+        fi
+        files=("${contents[@]}" SHA256SUMS)
         # Recompute the fixed manifest before any remote write. Treat all downloaded files as data.
-        for name in "$archive" LICENSE BUILD-INFO.txt SHA256SUMS; do
+        for name in "${files[@]}"; do
           [[ -f "$output/$name" && ! -L "$output/$name" && -s "$output/$name" ]]
         done
-        [[ $(find "$output" -mindepth 1 -maxdepth 1 -printf . | wc -c) -eq 4 ]]
-        (cd "$output" && sha256sum -- "$archive" LICENSE BUILD-INFO.txt | cmp - SHA256SUMS)
+        [[ $(find "$output" -mindepth 1 -maxdepth 1 -printf . | wc -c) -eq ${#files[@]} ]]
+        (cd "$output" && sha256sum -- "${contents[@]}" | cmp - SHA256SUMS)
         state="$RUNNER_TEMP/existing-release.json"
         lookup_error="$RUNNER_TEMP/release-lookup.log"
         marker="StuHelper release assets: $GITHUB_REPOSITORY/$APPLICATION@$VERSION"
@@ -38,8 +43,8 @@ runs:
         fi
         verify=$(mktemp -d "$RUNNER_TEMP/release-verify.XXXXXX")
         trap 'rm -rf -- "$verify"' EXIT
-        for file in "$output"/*; do
-          name=$(basename "$file")
+        for name in "${files[@]}"; do
+          file="$output/$name"
           status=$(jq -r --arg name "$name" '[.assets[] | select(.name == $name) | .state // "uploaded"][0] // "missing"' "$state")
           if [[ "$draft" == true && "$status" == "starter" ]]; then
             gh release delete-asset "$VERSION" "$name" --yes
