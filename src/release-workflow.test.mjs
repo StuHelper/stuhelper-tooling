@@ -58,8 +58,10 @@ test('release passes tag and actual commit to the source builder and refuses fai
   fs.mkdirSync(path.join(directory, 'scripts'));
   fs.mkdirSync(path.join(directory, 'runtime'));
   fs.mkdirSync(path.join(directory, 'bin'));
-  fs.writeFileSync(path.join(directory, 'scripts/prepare-oracle-driver.py'), 'from pathlib import Path\nPath("prepared").touch()\n');
-  fs.writeFileSync(path.join(directory, 'scripts/build-oracle-sync.sh'), 'set -eu\ntest -f prepared\nprintf "%s\\n%s\\n" "$1" "$2" > "$RUNNER_TEMP/build-arguments"\nexit 23\n');
+  fs.mkdirSync(path.join(directory, '.stuhelper-release-tools'));
+  fs.writeFileSync(path.join(directory, '.stuhelper-release-tools/checkout-marker'), 'shared workflow checkout');
+  fs.writeFileSync(path.join(directory, 'scripts/prepare-oracle-driver.py'), 'import os\nfrom pathlib import Path\nPath(os.environ["RUNNER_TEMP"], "prepared").touch()\n');
+  fs.writeFileSync(path.join(directory, 'scripts/build-oracle-sync.sh'), 'set -eu\ntest -f "$RUNNER_TEMP/prepared"\ntest -z "$(git status --porcelain)"\nmkdir -p .tools/driver-cache\ntouch .tools/driver-cache/generated\nchmod a-w .tools/driver-cache\nprintf "%s\\n%s\\n" "$1" "$2" > "$RUNNER_TEMP/build-arguments"\nexit 23\n');
   fs.writeFileSync(path.join(directory, 'bin/gh'), '#!/bin/sh\ntouch "$RUNNER_TEMP/unverified-upload"\n', { mode: 0o755 });
   execFileSync('git', ['init', '-q'], { cwd: directory });
   execFileSync('git', ['add', 'scripts'], { cwd: directory });
@@ -75,6 +77,7 @@ test('release passes tag and actual commit to the source builder and refuses fai
   assert.deepEqual(fs.readFileSync(path.join(runtime, 'build-arguments'), 'utf8').trim().split('\n'), [path.join(runtime, 'release-payload/stuhelper-oracle-sync'), `v9.8.7@${revision}`]);
   assert(!fs.existsSync(path.join(runtime, 'unverified-upload')));
   assert.deepEqual(fs.readdirSync(path.join(runtime, 'release-output')), []);
+  assert.equal(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: directory, encoding: 'utf8' }).match(/^worktree /gm)?.length, 1);
 });
 
 for (const [application, defect] of [
@@ -100,6 +103,7 @@ chmod +x "$1"`);
     }
     fs.writeFileSync(path.join(root, 'LICENSE'), 'fixture');
     execFileSync('git', ['init', '-q'], { cwd: root });
+    if (application === 'campus-adapters') execFileSync('git', ['add', 'scripts'], { cwd: root });
     execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture'], { cwd: root });
     const result = spawnSync('bash', ['-c', build.run], { cwd: root, encoding: 'utf8',
       env: { PATH: root + '/bin:' + process.env.PATH, APPLICATION: application, VERSION: 'v1.2.3', RUNNER_TEMP: root } });
