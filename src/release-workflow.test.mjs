@@ -29,6 +29,9 @@ test('release passes tag and actual commit to the source builder and refuses fai
     assert.equal(build.permissions?.contents ?? value.permissions.contents, 'read');
     assert.match(build.if, /github.event_name != 'pull_request_target'/);
     assert.equal(publish.needs, 'build');
+    assert.equal(publish.if, "needs.build.outputs.publish-assets == 'true'");
+    assert.equal(build.outputs['publish-assets'], '${{ steps.build.outputs.publish-assets }}');
+    assert.equal(value.on.workflow_call.outputs['publish-assets'].value, '${{ jobs.build.outputs.publish-assets }}');
     assert.deepEqual(publish['runs-on'], build['runs-on']);
     assert.equal(publish.environment, 'release');
     assert.equal(publish.permissions.contents, 'write');
@@ -156,4 +159,53 @@ test('release verifies annotated tag ancestry before packaging', t => {
   assert.equal(spawnSync('bash', ['-c', verifyTag.run], { cwd: directory, env: { ...process.env, APPLICATION: 'backend', VERSION: 'v1.2.0' }, encoding: 'utf8' }).status, 0);
   assert.notEqual(spawnSync('bash', ['-c', verifyTag.run], { cwd: directory, env: { ...process.env, APPLICATION: 'backend', VERSION: 'v1.2.1' }, encoding: 'utf8' }).status, 0);
 
+});
+
+test('only the exact annotated delivery marker suppresses GitHub Release publication', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'release-delivery-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: directory, stdio: 'ignore' });
+  git('init', '-q');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture');
+  const delivery = action.runs.steps.find(step => step.id === 'delivery');
+  for (const [message, enabled] of [['standard', true], ['Release-Assets: actions-only extra', true], ['Release-Assets: actions-only', false]]) {
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'tag', '-fa', 'v1.2.3', '-m', 'fixture', '-m', message);
+    const output = path.join(directory, 'output');
+    fs.writeFileSync(output, '');
+    const result = spawnSync('bash', ['-c', delivery.run], {
+      cwd: directory, encoding: 'utf8', env: { ...process.env, VERSION: 'v1.2.3', GITHUB_OUTPUT: output },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(output, 'utf8'), `publish-assets=${enabled}\n`);
+  }
+});
+
+test('production Admin build uses the application env file and checks generated asset paths', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-release-base-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const app = path.join(directory, 'apps/web-antd');
+  for (const entry of ['apps/web-antd/dist', 'bin', 'runtime', 'bad-runtime']) fs.mkdirSync(path.join(directory, entry), { recursive: true });
+  fs.writeFileSync(path.join(directory, 'LICENSE'), 'fixture license');
+  fs.writeFileSync(path.join(directory, 'bin/pnpm'), `#!/bin/sh
+set -eu
+if [ "$*" = 'run build' ]; then
+  grep -Fxq VITE_BASE=/admin/ apps/web-antd/.env.production.local
+  printf '<script src="%s/assets/example.js"></script>' "$ASSET_PREFIX" > apps/web-antd/dist/index.html
+fi
+`, { mode: 0o755 });
+  execFileSync('git', ['init', '-q'], { cwd: directory });
+  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture'], { cwd: directory });
+  const run = (runtime, prefix) => spawnSync('bash', ['-c', build.run], {
+    cwd: directory, encoding: 'utf8', env: { ...process.env, PATH: `${directory}/bin:${process.env.PATH}`,
+      APPLICATION: 'admin', VERSION: 'v1.2.3', GITHUB_REPOSITORY: 'fixture/admin',
+      PUBLISH_RELEASE_ASSETS: 'false', ASSET_PREFIX: prefix,
+      RUNNER_TEMP: path.join(directory, runtime) },
+  });
+  const valid = run('runtime', '/admin');
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.match(fs.readFileSync(path.join(directory, 'runtime/release-output/BUILD-INFO.txt'), 'utf8'), /VITE_BASE: \/admin\//);
+  fs.unlinkSync(path.join(app, '.env.production.local'));
+  const invalid = run('bad-runtime', '');
+  assert.notEqual(invalid.status, 0);
+  assert.deepEqual(fs.readdirSync(path.join(directory, 'bad-runtime/release-output')), []);
 });

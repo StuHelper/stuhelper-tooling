@@ -7,6 +7,10 @@ inputs:
   modules-read-token:
     description: Private module read token
     default: ''
+outputs:
+  publish-assets:
+    description: Whether this tag requests GitHub Release attachments
+    value: ${{ steps.delivery.outputs.publish-assets }}
 runs:
   using: composite
   steps:
@@ -19,6 +23,15 @@ runs:
         test "$(git cat-file -t "refs/tags/$VERSION")" = tag
         test "$(git rev-parse "refs/tags/$VERSION^{commit}")" = "$(git rev-parse HEAD)"
         git merge-base --is-ancestor HEAD origin/main
+    - name: Select release delivery
+      id: delivery
+      shell: bash
+      run: |
+        set -euo pipefail
+        message=$(git for-each-ref --format='%(contents)' "refs/tags/$VERSION")
+        publish_assets=true
+        if grep -Fxq 'Release-Assets: actions-only' <<< "$message"; then publish_assets=false; fi
+        printf 'publish-assets=%s\n' "$publish_assets" >> "$GITHUB_OUTPUT"
     - uses: StuHelper/stuhelper-tooling/actions/setup@v0.1.12
       with:
         go-version-file: ${{ (inputs.application == 'backend' || inputs.application == 'campus-adapters') && '.go-version' || '' }}
@@ -36,10 +49,13 @@ runs:
         go mod download
     - name: Build fixed source
       shell: bash
+      env:
+        PUBLISH_RELEASE_ASSETS: ${{ steps.delivery.outputs.publish-assets }}
       run: |
         set -euo pipefail
         output="$RUNNER_TEMP/release-output"
         payload="$RUNNER_TEMP/release-payload"
+        publish_assets=${PUBLISH_RELEASE_ASSETS:-true}
         mkdir "$output" "$payload"
         revision=$(git rev-parse HEAD)
         export SOURCE_DATE_EPOCH
@@ -60,14 +76,28 @@ runs:
             bash scripts/build-oracle-sync.sh "$payload/stuhelper-oracle-sync" "$expected"
             "$payload/stuhelper-oracle-sync" --mode=version |
               jq -se --arg expected "$expected" 'length == 1 and .[0].source_version == $expected' > /dev/null
+            if test "$publish_assets" = false; then
+              cp scripts/buaa_teacher_sites.py scripts/buaa_teacher_lean.py scripts/teacher-portrait-exclusions.txt "$payload/"
+            fi
             ;;
           web|admin)
             pnpm install --frozen-lockfile
-            if test "$APPLICATION" = admin; then pnpm run setup; fi
+            if test "$APPLICATION" = admin; then
+              pnpm run setup
+              if test "$publish_assets" = false; then
+                admin_env=apps/web-antd/.env.production.local
+                [[ ! -e "$admin_env" && ! -L "$admin_env" ]]
+                printf '%s\n' 'VITE_BASE=/admin/' > "$admin_env"
+              fi
+            fi
             pnpm run build
             directory=dist
             if test "$APPLICATION" = admin; then directory=apps/web-antd/dist; fi
             [[ -f "$directory/index.html" && -s "$directory/index.html" ]] || { echo "Missing $directory/index.html" >&2; exit 1; }
+            if [[ "$APPLICATION" = admin && "$publish_assets" = false ]]; then
+              grep -Eq '(src|href)="/admin/assets/' "$directory/index.html"
+              if grep -Eq '(src|href)="/assets/' "$directory/index.html"; then exit 1; fi
+            fi
             cp -a "$directory/." "$payload/"
             ;;
         esac
@@ -81,6 +111,7 @@ runs:
           echo "Source: $GITHUB_REPOSITORY@$VERSION ($revision)"
           echo "Node: $(node --version); pnpm: $(pnpm --version)"
           if [[ "$APPLICATION" =~ ^(backend|campus-adapters)$ ]]; then go version; fi
+          if [[ "$APPLICATION" = admin && "$publish_assets" = false ]]; then echo 'VITE_BASE: /admin/'; fi
           echo "Target: linux/amd64; GOWORK=off; CGO_ENABLED=0 (Go builds)"
         } > "$output/BUILD-INFO.txt"
         files=("$archive" LICENSE BUILD-INFO.txt)
