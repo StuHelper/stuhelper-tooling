@@ -190,7 +190,7 @@ test('production Admin build uses the application env file and checks generated 
 set -eu
 if [ "$*" = 'run build' ]; then
   grep -Fxq VITE_BASE=/admin/ apps/web-antd/.env.production.local
-  printf '<script src="%s/assets/example.js"></script>' "$ASSET_PREFIX" > apps/web-antd/dist/index.html
+  printf '<script src="/admin/_app.config.js"></script><script type="module" crossorigin src="%s/jse/example.js"></script><link rel="stylesheet" href="/admin/css/example.css">' "$ASSET_PREFIX" > apps/web-antd/dist/index.html
 fi
 `, { mode: 0o755 });
   execFileSync('git', ['init', '-q'], { cwd: directory });
