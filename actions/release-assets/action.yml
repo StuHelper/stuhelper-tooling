@@ -32,7 +32,7 @@ runs:
         publish_assets=true
         if grep -Fxq 'Release-Assets: actions-only' <<< "$message"; then publish_assets=false; fi
         printf 'publish-assets=%s\n' "$publish_assets" >> "$GITHUB_OUTPUT"
-    - uses: StuHelper/stuhelper-tooling/actions/setup@v0.1.12
+    - uses: StuHelper/stuhelper-tooling/actions/setup@v0.1.16
       with:
         go-version-file: ${{ (inputs.application == 'backend' || inputs.application == 'campus-adapters') && '.go-version' || '' }}
     - name: Download private Go dependencies
@@ -95,8 +95,12 @@ runs:
             if test "$APPLICATION" = admin; then directory=apps/web-antd/dist; fi
             [[ -f "$directory/index.html" && -s "$directory/index.html" ]] || { echo "Missing $directory/index.html" >&2; exit 1; }
             if [[ "$APPLICATION" = admin && "$publish_assets" = false ]]; then
-              grep -Eq '(src|href)="/admin/assets/' "$directory/index.html"
-              if grep -Eq '(src|href)="/assets/' "$directory/index.html"; then exit 1; fi
+              module_entries=$(grep -Eo '<script[^>]*>' "$directory/index.html" | grep -E 'type="module"')
+              grep -Eq 'src="/admin/[^"?]+\.m?js([?][^"]*)?"' <<< "$module_entries"
+              if grep -Eo '(src|href)="/[^"/][^"]*"' "$directory/index.html" | grep -Ev '="/admin/' > /dev/null; then
+                echo 'Admin index contains a root-relative resource outside /admin/' >&2
+                exit 1
+              fi
             fi
             cp -a "$directory/." "$payload/"
             ;;
