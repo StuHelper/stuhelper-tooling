@@ -55,22 +55,22 @@ test('release passes tag and actual commit to the source builder and refuses fai
   assert.ok(!action.runs.steps.some(step => step.uses?.startsWith('actions/checkout@')));
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'stuhelper-release-'));
   t.after(() => fs.rmSync(directory, { recursive: true }));
-  fs.mkdirSync(path.join(directory, 'scripts'));
+  fs.mkdirSync(path.join(directory, 'adapters/scripts'), { recursive: true });
   fs.mkdirSync(path.join(directory, 'runtime'));
   fs.mkdirSync(path.join(directory, 'bin'));
   fs.mkdirSync(path.join(directory, '.stuhelper-release-tools'));
   fs.writeFileSync(path.join(directory, '.stuhelper-release-tools/checkout-marker'), 'shared workflow checkout');
-  fs.writeFileSync(path.join(directory, 'scripts/prepare-oracle-driver.py'), 'import os\nfrom pathlib import Path\nPath(os.environ["RUNNER_TEMP"], "prepared").touch()\n');
-  fs.writeFileSync(path.join(directory, 'scripts/build-oracle-sync.sh'), 'set -eu\ntest -f "$RUNNER_TEMP/prepared"\ntest -z "$(git status --porcelain)"\nmkdir -p .tools/driver-cache\ntouch .tools/driver-cache/generated\nchmod a-w .tools/driver-cache\nprintf "%s\\n%s\\n" "$1" "$2" > "$RUNNER_TEMP/build-arguments"\nexit 23\n');
+  fs.writeFileSync(path.join(directory, 'adapters/scripts/prepare-oracle-driver.py'), 'import os\nfrom pathlib import Path\nPath(os.environ["RUNNER_TEMP"], "prepared").touch()\n');
+  fs.writeFileSync(path.join(directory, 'adapters/scripts/build-oracle-sync.sh'), 'set -eu\ntest -f "$RUNNER_TEMP/prepared"\ntest -z "$(git status --porcelain)"\nmkdir -p .tools/driver-cache\ntouch .tools/driver-cache/generated\nchmod a-w .tools/driver-cache\nprintf "%s\\n%s\\n" "$1" "$2" > "$RUNNER_TEMP/build-arguments"\nexit 23\n');
   fs.writeFileSync(path.join(directory, 'bin/gh'), '#!/bin/sh\ntouch "$RUNNER_TEMP/unverified-upload"\n', { mode: 0o755 });
   execFileSync('git', ['init', '-q'], { cwd: directory });
-  execFileSync('git', ['add', 'scripts'], { cwd: directory });
+  execFileSync('git', ['add', 'adapters/scripts'], { cwd: directory });
   execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'synthetic source'], { cwd: directory });
   const revision = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: directory, encoding: 'utf8' }).trim();
   const runtime = path.join(directory, 'runtime');
   const result = spawnSync('bash', ['-euo', 'pipefail', '-c', build.run], {
     cwd: directory,
-    env: { ...process.env, PATH: `${path.join(directory, 'bin')}:${process.env.PATH}`, APPLICATION: 'campus-adapters', VERSION: 'v9.8.7', RUNNER_TEMP: runtime },
+    env: { ...process.env, PATH: `${path.join(directory, 'bin')}:${process.env.PATH}`, APPLICATION: 'verification', VERSION: 'v9.8.7', RUNNER_TEMP: runtime },
     encoding: 'utf8',
   });
   assert.equal(result.status, 23, result.stderr);
@@ -122,18 +122,18 @@ chmod +x "$(dirname "$1")/school-project"
 
 for (const [application, defect] of [
   ['backend', 'missing entry'], ['web', 'empty dist'], ['admin', 'empty dist'],
-  ['web', 'directory as entry'], ['campus-adapters', 'incorrect version'], ['campus-adapters', 'multiple versions'],
+  ['web', 'directory as entry'], ['verification', 'incorrect version'], ['verification', 'multiple versions'],
 ]) {
   test(application + ' rejects ' + defect + ' before archiving', t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'payload-check-'));
     t.after(() => fs.rmSync(root, { recursive: true }));
-    for (const dir of ['bin', 'scripts', 'dist', 'apps/web-antd/dist']) fs.mkdirSync(path.join(root, dir), { recursive: true });
+    for (const dir of ['bin', 'adapters/scripts', 'dist', 'apps/web-antd/dist']) fs.mkdirSync(path.join(root, dir), { recursive: true });
     for (const name of ['pnpm', 'gh']) fs.writeFileSync(path.join(root, 'bin', name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    fs.writeFileSync(path.join(root, 'scripts/prepare-oracle-driver.py'), '');
-    fs.writeFileSync(path.join(root, 'scripts/build-oracle-sync.sh'), `printf '%s\\n' '#!/bin/sh' 'echo "{\\"source_version\\":\\"wrong\\"}"' > "$1"\nchmod +x "$1"\n`);
+    fs.writeFileSync(path.join(root, 'adapters/scripts/prepare-oracle-driver.py'), '');
+    fs.writeFileSync(path.join(root, 'adapters/scripts/build-oracle-sync.sh'), `printf '%s\\n' '#!/bin/sh' 'echo "{\\"source_version\\":\\"wrong\\"}"' > "$1"\nchmod +x "$1"\n`);
     if (defect === 'directory as entry') fs.mkdirSync(path.join(root, 'dist/index.html'));
     if (defect === 'multiple versions') {
-      fs.writeFileSync(path.join(root, 'scripts/build-oracle-sync.sh'), `#!/bin/bash
+      fs.writeFileSync(path.join(root, 'adapters/scripts/build-oracle-sync.sh'), `#!/bin/bash
 cat > "$1" <<EOF
 #!/bin/sh
 echo '{"source_version":"other"}'
@@ -143,7 +143,7 @@ chmod +x "$1"`);
     }
     fs.writeFileSync(path.join(root, 'LICENSE'), 'fixture');
     execFileSync('git', ['init', '-q'], { cwd: root });
-    if (application === 'campus-adapters') execFileSync('git', ['add', 'scripts'], { cwd: root });
+    if (application === 'verification') execFileSync('git', ['add', 'adapters/scripts'], { cwd: root });
     execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture'], { cwd: root });
     const result = spawnSync('bash', ['-c', build.run], { cwd: root, encoding: 'utf8',
       env: { PATH: root + '/bin:' + process.env.PATH, APPLICATION: application, VERSION: 'v1.2.3', RUNNER_TEMP: root } });
