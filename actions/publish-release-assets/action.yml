@@ -9,7 +9,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        [[ "$APPLICATION" =~ ^(backend|web|admin|campus-adapters)$ ]]
+        [[ "$APPLICATION" =~ ^(backend|web|admin|campus-adapters|verification)$ ]]
         [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
         archive="stuhelper-$APPLICATION-$VERSION-linux-amd64.tar.gz"
         if [[ "$APPLICATION" =~ ^(web|admin)$ ]]; then archive="stuhelper-$APPLICATION-$VERSION.tar.gz"; fi

@@ -80,6 +80,46 @@ test('release passes tag and actual commit to the source builder and refuses fai
   assert.equal(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: directory, encoding: 'utf8' }).match(/^worktree /gm)?.length, 1);
 });
 
+test('consolidated verification release builds adapter tools from adapters/ subdirectory', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'stuhelper-release-verification-'));
+  t.after(() => fs.rmSync(directory, { recursive: true }));
+  fs.mkdirSync(path.join(directory, 'adapters/scripts'), { recursive: true });
+  fs.mkdirSync(path.join(directory, 'runtime'));
+  fs.mkdirSync(path.join(directory, 'bin'));
+  fs.writeFileSync(path.join(directory, 'LICENSE'), 'fixture license');
+  fs.writeFileSync(path.join(directory, 'adapters/scripts/prepare-oracle-driver.py'), 'import os\nfrom pathlib import Path\nPath(os.environ["RUNNER_TEMP"], "prepared").touch()\n');
+  fs.writeFileSync(path.join(directory, 'adapters/scripts/build-oracle-sync.sh'), `#!/bin/bash
+set -eu
+test -f "$RUNNER_TEMP/prepared"
+cat > "$1" <<EOF
+#!/bin/sh
+echo '{"source_version":"'"$2"'"}'
+EOF
+chmod +x "$1"
+touch "$(dirname "$1")/school-project"
+chmod +x "$(dirname "$1")/school-project"
+`);
+  execFileSync('git', ['init', '-q'], { cwd: directory });
+  execFileSync('git', ['add', 'LICENSE', 'adapters/scripts'], { cwd: directory });
+  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'consolidated verification'], { cwd: directory });
+  const runtime = path.join(directory, 'runtime');
+  const result = spawnSync('bash', ['-euo', 'pipefail', '-c', build.run], {
+    cwd: directory,
+    env: {
+      ...process.env,
+      PATH: `${path.join(directory, 'bin')}:${process.env.PATH}`,
+      APPLICATION: 'verification',
+      VERSION: 'v0.2.0',
+      RUNNER_TEMP: runtime,
+      GITHUB_REPOSITORY: 'StuHelper/stuhelper-verification',
+    },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert(fs.existsSync(path.join(runtime, 'release-output/stuhelper-verification-v0.2.0-linux-amd64.tar.gz')));
+  assert(fs.existsSync(path.join(runtime, 'release-output/SHA256SUMS')));
+});
+
 for (const [application, defect] of [
   ['backend', 'missing entry'], ['web', 'empty dist'], ['admin', 'empty dist'],
   ['web', 'directory as entry'], ['campus-adapters', 'incorrect version'], ['campus-adapters', 'multiple versions'],
