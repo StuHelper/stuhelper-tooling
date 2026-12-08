@@ -12,6 +12,18 @@ const markdown = new MarkdownIt();
 const categories = new Set(['design', 'spec', 'development', 'guide', 'adr']);
 const statuses = new Set(['Draft', 'InReview', 'Accepted', 'Rejected', 'Deprecated', 'Superseded', 'Archived']);
 const placeholder = /YYYY-MM-DD|\{\{[^{}\n]+\}\}|<待填写>|\bTODO\s*[:：]/u;
+const archivedRepos = new Set([
+  'stuhelper-campus-adapters', 'stuhelper-favorites', 'stuhelper-information-query',
+  'stuhelper-media', 'stuhelper-moderation', 'stuhelper-notifications',
+  'stuhelper-qq-binding', 'stuhelper-search', 'stuhelper-storage-bhpan',
+  'stuhelper-storage-contribution',
+]);
+const defaultAliases = [
+  ['有效学生资格', '有效校园资格'],
+  ['学生认证通过', '有效校园资格'],
+  ['已认证学生', '有效校园资格'],
+  ['网盘', '云盘'],
+];
 const posix = (value) => value.split(path.sep).join('/');
 
 function inside(root, target) {
@@ -172,7 +184,7 @@ export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = D
     const cells = line.split('|').map(cell => cell.trim());
     if (cells.length !== 7 || cells[5] === '替代表述' || /^:?-{3,}:?$/.test(cells[5])) return [];
     return cells[5].split('、').map(alias => alias.trim()).filter(alias => alias && !['-', '—', '无'].includes(alias)).map(alias => [alias, cells[1]]);
-  }) : [];
+  }) : defaultAliases;
   const siteFile = path.join(root, 'mkdocs.yml');
   const siteConfig = fs.existsSync(siteFile) ? parseYaml(fs.readFileSync(siteFile, 'utf8'), { logLevel: 'silent' }) : null;
   const repository = siteConfig?.repo_url?.replace(/\/+$/, '');
@@ -227,6 +239,11 @@ export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = D
       if (hit) reportAt(hit.line, `use standard term "${canonical}" instead of "${alias}"`);
     }
     for (let { href, line } of parsed.links) {
+      const archivedMatch = href?.match(/^https:\/\/github\.com\/StuHelper\/([^/]+)\/(?:blob|tree)\/(develop|main)(?:[/?#]|$)/);
+      if (archivedMatch && archivedRepos.has(archivedMatch[1])) {
+        reportAt(line, `archived repository branch link: ${href}`);
+        continue;
+      }
       let github = false;
       if (repository && href?.startsWith(`${repository}/blob/develop/`)) {
         const url = new URL(href);

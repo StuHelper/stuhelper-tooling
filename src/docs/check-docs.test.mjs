@@ -143,6 +143,25 @@ test('standard terminology rejects old aliases but accepts code identifiers', (t
   assert.match(errors[0], /use standard term/);
 });
 
+test('standalone repositories enforce built-in standard terms and reject mutable archived repo links', (t) => {
+  const root = fixture(t, {
+    'README.md': [
+      '# 子仓说明',
+      '',
+      '需要有效学生资格并绑定网盘。',
+      '',
+      '[旧分支](https://github.com/StuHelper/stuhelper-media/blob/develop/docs/spec/media.md)',
+      '[历史提交](https://github.com/StuHelper/stuhelper-storage-bhpan/blob/0a4ab1d46e38d793d82d917be8f4b266d20f89c9/docs/development/bhpan.md)',
+    ].join('\n'),
+  });
+  const errors = checkDocs(root).errors;
+  assert.deepEqual(errors, [
+    'README.md:3: use standard term "有效校园资格" instead of "有效学生资格"',
+    'README.md:3: use standard term "云盘" instead of "网盘"',
+    'README.md:5: archived repository branch link: https://github.com/StuHelper/stuhelper-media/blob/develop/docs/spec/media.md',
+  ]);
+});
+
 test('repository GitHub links validate files and GitHub anchors locally', (t) => {
   const root = fixture(t, {
     'mkdocs.yml': 'repo_url: https://github.com/StuHelper/example\nnav:\n  - Topic: spec/a.md\n',
@@ -167,7 +186,7 @@ test('new topics must appear in both category index and site navigation', (t) =>
 
 test('paragraph limits count rendered text, allow technical contrast, and report source lines', t => {
   const root = fixture(t, {
-    'README.md': '# Title\n\n[Short label](https://example.org/' + 'a'.repeat(400) + ')\n\n服务端鉴权前置不是可选项而是硬性边界，' + '文'.repeat(330) + '\n\n' + '文'.repeat(351) + '\n',
+    'README.md': '# Title\n\n[Short label](https://example.org/' + 'a'.repeat(400) + ')\n\n服务端每次请求先校验会话权限，' + '文'.repeat(330) + '\n\n' + '文'.repeat(351) + '\n',
   });
   const errors = checkDocs(root).errors;
   assert.equal(errors.length, 1);
