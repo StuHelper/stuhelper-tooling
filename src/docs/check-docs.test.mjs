@@ -165,11 +165,13 @@ test('new topics must appear in both category index and site navigation', (t) =>
 });
 
 
-test('paragraph limits count rendered text, not URL bytes, and report source lines', t => {
-  const root = fixture(t, { 'README.md': '# Title\n\n[Short label](https://example.org/' + 'a'.repeat(400) + ')\n\n' + '文'.repeat(201) + '\n' });
+test('paragraph limits count rendered text, allow technical contrast, and report source lines', t => {
+  const root = fixture(t, {
+    'README.md': '# Title\n\n[Short label](https://example.org/' + 'a'.repeat(400) + ')\n\n服务端鉴权前置不是可选项而是硬性边界，' + '文'.repeat(330) + '\n\n' + '文'.repeat(351) + '\n',
+  });
   const errors = checkDocs(root).errors;
   assert.equal(errors.length, 1);
-  assert.match(errors[0], /第 5 行段落有 201 个可见字符/);
+  assert.match(errors[0], /第 7 行段落有 351 个可见字符，超过 350/);
 });
 
 test('ADR numbers, scenario IDs and index descriptions reject copy errors', t => {

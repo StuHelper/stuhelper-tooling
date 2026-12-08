@@ -1,6 +1,6 @@
 # StuHelper 工程工具
 
-<!-- updated: 2026-11-21 -->
+更新日期：2026-12-09。
 
 供 StuHelper 各仓库使用的公共检查器、GitHub Actions 和 Lefthook 预设。模块清单、业务术语和部署配置由所属仓库维护。
 
@@ -19,7 +19,7 @@
 | `repository` | 跟踪文件和未被忽略的新文件的 JSON/YAML 语法、受限路径、私钥头与脚本执行权限 |
 | `contracts` | 生成文件标记、`contracts/*.source.json` 的来源提交、版本与摘要，以及生成文件变更是否涉及契约或生成器 |
 | `docs [--glossary FILE]` | Markdown、元信息、日期、场景与 ADR 编号、导航、链接和项目术语 |
-| `i18n` | 按 `locale-policy.yaml` 核对语言、文字方向和默认时区，合并检查应用与共享组件的消息键、插值和复数分支 |
+| `i18n` | 按 `locale-policy.yaml` 核对语言、文字方向和默认时区，检查各端词典完整性、插值、复数分支，以及 Web/Admin（`.vue`/`.ts`）与微信小程序（`.wxml`/`.ts`）的裸文本零容忍规则 |
 | `locale-policy [--write]` | 比对 YAML 和运行时 JSON 快照。加 `--write` 从 YAML 生成 JSON |
 | `staged [--eslint] [--glossary FILE]` | 检查暂存快照的文件安全、语法和 Git 权限，按变更联动文档、国际化与契约检查。加 `--eslint` 检查暂存的前端文件 |
 | `workflows` | 用 actionlint 验证 GitHub 工作流 |

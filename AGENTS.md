@@ -1,11 +1,18 @@
 # 工程约定
 
-<!-- updated: 2026-11-21 -->
+更新日期：2026-12-09。
 
-共享工具服务于本地开发和 GitHub CI，项目配置由调用方提供。编排脚本使用 Node.js ESM。检查默认只读，失败时返回非零退出码。直接执行的脚本须提供 shebang 并在 Git 索引中设置执行位。
+遵循 [StuHelper 根仓工程约定](https://github.com/StuHelper/stuhelper/blob/develop/AGENTS.md)。本仓库维护跨仓复用的检查器 CLI（`@stuhelper/engineering-tools`）、共享 GitHub Actions 与 Lefthook 预设，业务配置由各调用方仓库提供。
 
-修改检查器的关键规则或失败路径时更新回归用例。通过 `make setup` 按锁文件安装依赖，使用 `make check` 执行本仓检查。修改打包范围时运行 `make build` 核对工具包内容。GitHub 输出使用文件注解和摘要，本地输出提供检查名称与失败原因。
+## 专属边界与约束
 
-公开仓库的普通 Linux 检查使用 GitHub 托管的 `ubuntu-26.04`，私有仓库使用 `stuhelper-arc` runner 组。维护共享工作流时保留调用方依赖的检查名称与仓库可见性边界。私有镜像构建使用站点提供的远程 BuildKit。生产凭据留在获准的私有环境。
+- 编排与检查脚本使用 Node.js ESM；检查器默认只读，失败时返回非零退出码；直接执行的脚本须包含 shebang 并在 Git 索引中标记可执行位。
+- 语法解析、AST 遍历、Markdown 校验与 YAML 处理优先复用成熟标准库，不在检查器中手写复杂词法或语法解析器。
+- 文档检查器（`src/docs/check-docs.mjs`）执行单段 350 可见字符上限、术语表校验、Frontmatter 元数据、场景/ADR 编号唯一性与 `mkdocs.yml` 导航一致性检查。
+- 国际化检查规则（`src/i18n/`）要求覆盖八种语言和阿拉伯语 RTL，Web/Admin（`.vue`/`.ts`）与微信小程序（`.wxml`/`.ts`）均遵循裸文本零容忍原则。
+- 维护共享工作流时保持公开仓库（GitHub 托管 `ubuntu-26.04`）与私有仓库（`stuhelper-arc`）的 runner 隔离，保留调用方依赖的作业名与只读权限边界。
 
-从最新 `origin/develop` 建独立任务工作树，变更通过 PR squash 合入 develop。发行须经负责人授权。已发行 tag 保持不可变，消费者固定已核验的发行 tag。分别记录源码检查、制品发行和实际部署结果。
+## 本地验证
+
+- 修改检查器规则或失败路径时同步补充回归测试，执行 `make setup && make check` 验证仓库检查、单测、文档和工作流。
+- 调整打包入口或发布文件清单时运行 `make build` 核对工具包内容。

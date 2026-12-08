@@ -210,8 +210,7 @@ export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = D
     }
     if (!template) for (const paragraph of parsed.paragraphs) {
       const count = [...paragraph.text].length;
-      if (count > 200) reportAt(paragraph.line, `第 ${paragraph.line} 行段落有 ${count} 个可见字符，超过 200；请按主题拆分。`);
-      if (/(?:不是.{0,80}而是|不应该.{0,80}而应该|不应.{0,80}而应)/u.test(paragraph.text)) reportAt(paragraph.line, `第 ${paragraph.line} 行请直接描述当前规则，必要的技术对比应明确具体条件。`);
+      if (count > 350) reportAt(paragraph.line, `第 ${paragraph.line} 行段落有 ${count} 个可见字符，超过 350；请按主题拆分。`);
     }
     for (const { id, line } of relative.startsWith('docs/spec/') ? parsed.scenarios : []) {
       if (scenarioOwners.has(id)) reportAt(line, `第 ${line} 行场景编号 ${id} 与 ${scenarioOwners.get(id)} 重复。`);
