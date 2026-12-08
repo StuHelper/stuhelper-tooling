@@ -91,7 +91,7 @@ export async function checkStaged(root, { eslint = false, glossary } = {}) {
         : undefined;
       errors.push(...await lintMarkdown(target), ...checkDocs(target, { base, env, glossary: resolvedGlossary }).errors);
     }
-    if (!errors.length && fs.existsSync(path.join(target, 'locale-policy.yaml')) && files.some(file => /^locale-policy\.(?:ya?ml|json)$|(?:^|\/)locales\/.*\.json$|\.(?:vue|ts|tsx)$/.test(file))) {
+    if (!errors.length && fs.existsSync(path.join(target, 'locale-policy.yaml')) && files.some(file => /^locale-policy\.(?:ya?ml|json)$|^module\.json$|(?:^|\/)locales\/.*\.json$|\.(?:vue|ts|tsx)$/.test(file))) {
       try { checkI18n(target); } catch (error) { errors.push(error.message); }
     }
     if (!errors.length && files.some(file => /\.gen\.(?:[cm]?[jt]s|go)$|^contracts\//.test(file))) {
