@@ -32,7 +32,7 @@ runs:
         publish_assets=true
         if grep -Fxq 'Release-Assets: actions-only' <<< "$message"; then publish_assets=false; fi
         printf 'publish-assets=%s\n' "$publish_assets" >> "$GITHUB_OUTPUT"
-    - uses: StuHelper/stuhelper-tooling/actions/setup@v0.1.18
+    - uses: StuHelper/stuhelper-tooling/actions/setup@v0.1.19
       with:
         go-version-file: ${{ (inputs.application == 'backend' || inputs.application == 'verification') && '.go-version' || '' }}
     - name: Download private Go dependencies
@@ -94,17 +94,22 @@ runs:
             ;;
           web|admin)
             pnpm install --frozen-lockfile
+            directory=dist
             if test "$APPLICATION" = admin; then
-              pnpm run setup
-              if test "$publish_assets" = false; then
+              if test -d apps/web-antd; then
+                pnpm run setup
                 admin_env=apps/web-antd/.env.production.local
+                directory=apps/web-antd/dist
+              else
+                pnpm run --if-present setup
+                admin_env=.env.production.local
+              fi
+              if test "$publish_assets" = false; then
                 [[ ! -e "$admin_env" && ! -L "$admin_env" ]]
                 printf '%s\n' 'VITE_BASE=/admin/' > "$admin_env"
               fi
             fi
             pnpm run build
-            directory=dist
-            if test "$APPLICATION" = admin; then directory=apps/web-antd/dist; fi
             [[ -f "$directory/index.html" && -s "$directory/index.html" ]] || { echo "Missing $directory/index.html" >&2; exit 1; }
             if [[ "$APPLICATION" = admin && "$publish_assets" = false ]]; then
               module_entries=$(grep -Eo '<script[^>]*>' "$directory/index.html" | grep -E 'type="module"')

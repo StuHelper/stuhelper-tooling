@@ -253,3 +253,48 @@ fi
   assert.notEqual(invalid.status, 0);
   assert.deepEqual(fs.readdirSync(path.join(directory, 'bad-runtime/release-output')), []);
 });
+
+test('single-package root Admin build writes root env file and verifies /admin/ asset paths', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-single-pkg-base-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  for (const entry of ['dist', 'bin', 'runtime', 'bad-runtime', 'empty-runtime']) fs.mkdirSync(path.join(directory, entry), { recursive: true });
+  fs.writeFileSync(path.join(directory, 'LICENSE'), 'fixture license');
+  fs.writeFileSync(path.join(directory, 'bin/pnpm'), `#!/bin/sh
+set -eu
+if [ "$*" = 'run setup' ]; then
+  echo 'single-package admin must not require a setup script' >&2
+  exit 1
+fi
+if [ "$*" = 'run build' ]; then
+  if [ "$ASSET_PREFIX" = 'empty' ]; then
+    rm -f dist/index.html
+    exit 0
+  fi
+  grep -Fxq VITE_BASE=/admin/ .env.production.local
+  printf '<script type="module" crossorigin src="%s/assets/index.js"></script><link rel="stylesheet" href="/admin/assets/index.css">' "$ASSET_PREFIX" > dist/index.html
+fi
+`, { mode: 0o755 });
+  execFileSync('git', ['init', '-q'], { cwd: directory });
+  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture'], { cwd: directory });
+  const run = (runtime, prefix) => spawnSync('bash', ['-c', build.run], {
+    cwd: directory, encoding: 'utf8', env: {
+      ...process.env, PATH: `${directory}/bin:${process.env.PATH}`,
+      APPLICATION: 'admin', VERSION: 'v1.2.3', GITHUB_REPOSITORY: 'fixture/admin',
+      PUBLISH_RELEASE_ASSETS: 'false', ASSET_PREFIX: prefix,
+      RUNNER_TEMP: path.join(directory, runtime),
+    },
+  });
+  const valid = run('runtime', '/admin');
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.match(fs.readFileSync(path.join(directory, 'runtime/release-output/BUILD-INFO.txt'), 'utf8'), /VITE_BASE: \/admin\//);
+  const archive = path.join(directory, 'runtime/release-output/stuhelper-admin-v1.2.3.tar.gz');
+  assert.match(execFileSync('tar', ['-xOzf', archive, './index.html'], { encoding: 'utf8' }), /\/admin\/assets\/index\.js/);
+  fs.unlinkSync(path.join(directory, '.env.production.local'));
+  const invalid = run('bad-runtime', '');
+  assert.notEqual(invalid.status, 0);
+  assert.deepEqual(fs.readdirSync(path.join(directory, 'bad-runtime/release-output')), []);
+  fs.unlinkSync(path.join(directory, '.env.production.local'));
+  const empty = run('empty-runtime', 'empty');
+  assert.notEqual(empty.status, 0);
+  assert.deepEqual(fs.readdirSync(path.join(directory, 'empty-runtime/release-output')), []);
+});
