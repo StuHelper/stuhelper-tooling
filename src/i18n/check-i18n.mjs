@@ -97,10 +97,13 @@ export function check(directory) {
     assert(['ltr', 'rtl'].includes(config.direction) && (language !== 'ar-EG' || config.direction === 'rtl'), `Invalid direction: ${language}`);
   }
   let appMessages = 0;
-  const admin = fs.existsSync(path.join(directory, 'apps/web-antd'));
+  const legacyAdminWorkspace = fs.existsSync(path.join(directory, 'apps/web-antd'));
+  const manifestPath = path.join(directory, 'module.json');
+  const moduleId = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, 'utf8')).id : undefined;
+  const isAdmin = legacyAdminWorkspace || moduleId === 'admin';
   const catalogues = Object.fromEntries(languages.map(language => [language, Object.create(null)]));
   for (const language of languages) {
-    if (admin) {
+    if (legacyAdminWorkspace) {
       for (const location of ['packages/locales/src/langs', 'apps/web-antd/src/locales/langs']) {
         const folder = path.join(directory, location, language);
         for (const file of files(folder).filter(file => file.endsWith('.json'))) {
@@ -114,17 +117,17 @@ export function check(directory) {
       }
     } else catalogues[language] = JSON.parse(fs.readFileSync(path.join(directory, `src/locales/${language}.json`), 'utf8'));
   }
-  const count = validateCatalogues(catalogues, languages, policy.same_text_exceptions?.[admin ? 'admin' : 'web']);
+  const count = validateCatalogues(catalogues, languages, policy.same_text_exceptions?.[isAdmin ? 'admin' : 'web']);
   const known = flatten(catalogues[policy.default]);
   const namespaces = new Set(Object.keys(catalogues[policy.default]));
-  const roots = admin ? ['apps/web-antd/src', 'packages'] : ['src'];
+  const roots = legacyAdminWorkspace ? ['apps/web-antd/src', 'packages'] : ['src'];
   for (const file of roots.flatMap(root => files(path.join(directory, root)))) {
     if (!/\.(vue|ts)$/.test(file) || /\.(test|spec|d|gen)\.ts$/.test(file)) continue;
     const text = fs.readFileSync(file, 'utf8');
-    const sharedPackage = admin && path.relative(directory, file).startsWith('packages' + path.sep);
+    const sharedPackage = legacyAdminWorkspace && path.relative(directory, file).startsWith('packages' + path.sep);
     if (sharedPackage
         && !/\bfrom\s*['"](?:@vben\/locales|vue-i18n)['"]/.test(text)) continue;
-    const keys = extractMessageKeys(text, { isVue: file.endsWith('.vue'), admin: admin && !sharedPackage, namespaces });
+    const keys = extractMessageKeys(text, { isVue: file.endsWith('.vue'), admin: isAdmin && !sharedPackage, namespaces });
     for (const key of keys) assert(Object.hasOwn(known, key), `${path.relative(directory, file)}: Unknown message key: ${key}`);
     const raw = findRawScriptText(text, { isVue: file.endsWith('.vue') });
     assert(!raw.length, raw.map(({ line }) =>
@@ -135,12 +138,12 @@ export function check(directory) {
     assert(Intl.DateTimeFormat.supportedLocalesOf([locale]).length, `Date locale unavailable: ${locale}`);
     assert(Intl.PluralRules.supportedLocalesOf([locale]).length, `Plural locale unavailable: ${locale}`);
   }
-  const applicationCount = admin ? appMessages : count;
+  const applicationCount = legacyAdminWorkspace ? appMessages : count;
   console.log(`PASS: ${languages.length} locales; application ${applicationCount} messages, shared components ${count - applicationCount}; keys, interpolation, plural forms and reviewed same-text exceptions`);
   if (process.env.GITHUB_STEP_SUMMARY && path.resolve(directory) === process.cwd()) {
     const rows = languages.map(language => `| ${language} | ${applicationCount} | ${count - applicationCount} | 100% |`);
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
-      '', `### ${admin ? 'Admin' : 'Web'} i18n catalogue coverage`, '',
+      '', `### ${isAdmin ? 'Admin' : 'Web'} i18n catalogue coverage`, '',
       '| Locale | Application keys | Shared keys | Structural coverage |',
       '| --- | ---: | ---: | ---: |', ...rows, '',
     ].join('\n'));

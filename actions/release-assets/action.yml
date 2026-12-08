@@ -94,17 +94,22 @@ runs:
             ;;
           web|admin)
             pnpm install --frozen-lockfile
+            directory=dist
             if test "$APPLICATION" = admin; then
-              pnpm run setup
-              if test "$publish_assets" = false; then
+              if test -d apps/web-antd; then
+                pnpm run setup
                 admin_env=apps/web-antd/.env.production.local
+                directory=apps/web-antd/dist
+              else
+                pnpm run --if-present setup
+                admin_env=.env.production.local
+              fi
+              if test "$publish_assets" = false; then
                 [[ ! -e "$admin_env" && ! -L "$admin_env" ]]
                 printf '%s\n' 'VITE_BASE=/admin/' > "$admin_env"
               fi
             fi
             pnpm run build
-            directory=dist
-            if test "$APPLICATION" = admin; then directory=apps/web-antd/dist; fi
             [[ -f "$directory/index.html" && -s "$directory/index.html" ]] || { echo "Missing $directory/index.html" >&2; exit 1; }
             if [[ "$APPLICATION" = admin && "$publish_assets" = false ]]; then
               module_entries=$(grep -Eo '<script[^>]*>' "$directory/index.html" | grep -E 'type="module"')

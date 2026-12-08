@@ -204,3 +204,38 @@ test('staged snapshots map linked node_modules and skip unrelated directory link
     assert.equal(fs.existsSync(path.join(target, 'loop')), false);
   });
 });
+
+test('staging module.json alone revalidates i18n admin vs web exceptions', async t => {
+  const { root, git } = repository(t);
+  const policy = {
+    default: 'zh-CN',
+    default_time_zone: 'Asia/Shanghai',
+    languages: {
+      'zh-CN': { direction: 'ltr' },
+      'en-US': { direction: 'ltr' },
+      'fr-FR': { direction: 'ltr' },
+    },
+    same_text_exceptions: {
+      admin: {
+        languages: {
+          'fr-FR': {
+            'page.brand': { value: 'Admin', reason: 'Same spelling in French UI' },
+          },
+        },
+      },
+    },
+  };
+  fs.mkdirSync(path.join(root, 'src/locales'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'module.json'), JSON.stringify({ id: 'admin' }));
+  fs.writeFileSync(path.join(root, 'locale-policy.yaml'), JSON.stringify(policy));
+  fs.writeFileSync(path.join(root, 'locale-policy.json'), JSON.stringify(policy));
+  fs.writeFileSync(path.join(root, 'src/locales/zh-CN.json'), JSON.stringify({ page: { brand: '管理端' } }));
+  fs.writeFileSync(path.join(root, 'src/locales/en-US.json'), JSON.stringify({ page: { brand: 'Admin' } }));
+  fs.writeFileSync(path.join(root, 'src/locales/fr-FR.json'), JSON.stringify({ page: { brand: 'Admin' } }));
+  git('add', '.');
+  git('commit', '-m', 'single-package admin i18n baseline');
+
+  fs.writeFileSync(path.join(root, 'module.json'), JSON.stringify({ id: 'web' }));
+  git('add', 'module.json');
+  await assert.rejects(checkStaged(root), /Unreviewed English text: fr-FR\/page\.brand/);
+});

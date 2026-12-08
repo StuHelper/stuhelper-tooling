@@ -40,3 +40,42 @@ test('admin validates shared sources, custom namespaces, collisions and locale s
   write('apps/web-antd/src/locales/langs/zh-CN/custom.json', { shared: { title: '冲突' } });
   assert.throws(() => check(root), /Duplicate|conflict/);
 });
+
+test('single-package admin uses root src/locales, admin exceptions and metadata key checks', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-single-locales-'));
+  t.after(() => fs.rmSync(root, { recursive: true }));
+  const write = (file, data) => {
+    const target = path.join(root, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, typeof data === 'string' ? data : JSON.stringify(data));
+  };
+  const policy = {
+    default: 'zh-CN',
+    default_time_zone: 'Asia/Shanghai',
+    languages: {
+      'zh-CN': { direction: 'ltr' },
+      'en-US': { direction: 'ltr' },
+      'fr-FR': { direction: 'ltr' },
+    },
+    same_text_exceptions: {
+      admin: {
+        languages: {
+          'fr-FR': {
+            'page.brand': { value: 'Admin', reason: 'Same spelling in French UI' },
+          },
+        },
+      },
+    },
+  };
+  write('module.json', { id: 'admin' });
+  write('locale-policy.yaml', policy);
+  write('locale-policy.json', policy);
+  write('src/locales/zh-CN.json', { page: { brand: '管理端', title: '总览' } });
+  write('src/locales/en-US.json', { page: { brand: 'Admin', title: 'Overview' } });
+  write('src/locales/fr-FR.json', { page: { brand: 'Admin', title: 'Vue générale' } });
+  write('src/router/routes.ts', "export const route = { meta: { title: 'page.title' } };");
+  check(root);
+
+  write('src/router/routes.ts', "export const route = { meta: { title: 'page.missing' } };");
+  assert.throws(() => check(root), /Unknown message key: page\.missing/);
+});
