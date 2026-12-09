@@ -97,7 +97,7 @@ test('GATE-GO-SQLC validates goose directives, sqlc.yaml schema, scoped constant
   assert.deepEqual(checkStandards(dir, { gates: ['go-sqlc'] }), []);
   fs.rmSync(path.join(dir, 'postgres/param_shadow.go'));
 
-  writeFile(dir, 'postgres/concat.go', 'package postgres\nfunc bad() string { return "SELECT id " + "FROM catalog.schools" }\n');
+  writeFile(dir, 'postgres/concat.go', 'package postgres\nfunc bad(col string) string { return "SELECT " + col + " FROM catalog.schools" }\n');
   errs = checkStandards(dir, { gates: ['go-sqlc'] });
   assert(errs.some(e => /forbidden inline SQL expression/.test(e)));
 });
@@ -134,7 +134,7 @@ test('GATE-GO-OUTBOX handles SQL comments/strings, exact schema/Up-section migra
     '-- +goose Up',
     "SELECT E'it\\'s safe: CREATE TABLE reviews.outbox (id text)';",
     'CREATE TABLE IF NOT EXISTS reviews.outbox_events (id uuid PRIMARY KEY);',
-    'INSERT INTO reviews.outbox_events (id) SELECT sub.id FROM (SELECT id FROM "reviews"."outbox" ORDER BY id) AS sub;',
+    'INSERT INTO reviews.outbox_events (id) SELECT o.id FROM reviews.types t JOIN "reviews"."outbox" o ON t.id = o.id;',
     'DROP TABLE IF EXISTS reviews.old_receipts, "reviews"."outbox";',
   ].join('\n') + '\n');
   assert.deepEqual(checkStandards(dir, { gates: ['go-outbox'], requireOutbox: true }), []);
@@ -224,6 +224,11 @@ func handle(w http.ResponseWriter, r *http.Request, auditEvent any, body any) {
 	default:
 		rev = "7"
 	}
+	if auditEvent != nil {
+		b, _ := json.Marshal(body)
+		_ = b
+		return
+	}
 	transport.RespondConditionalJSON(w, r, transport.ConditionalOptions{ETagRevision: rev, ComputeBody: func() (any, error) { return body, nil }})
 }
 `);
@@ -252,7 +257,8 @@ test('GATE-FE-QUERY uses Vue compiler & Babel scope for async.ts exports, comput
   // Clean workspace: local history param, unrelated paginator.usePaged(), commented <script>, read-only history.state, and hash-only LegalView.vue replaceState.
   const clean = makeTempDir(t);
   writeFile(clean, 'src/shared/composables/async.ts', 'export function useScopedQuery() {}\n');
-  writeFile(clean, 'src/demo.ts', 'const paginator = { usePaged() { return true; } };\nexport const ok = paginator.usePaged();\nexport function localHistory(history: { pushState: () => void }) { history.pushState(); }\n');
+  writeFile(clean, 'src/demo.ts', 'import { history } from "./history";\nconst paginator = { usePaged() { return true; } };\nexport const ok = paginator.usePaged();\nexport function localHistory() { history.pushState(); }\n');
+  writeFile(clean, 'src/generic.vue', '<script setup lang="ts">\nconst value = ref<string>("");\nexport { value };\n</script>\n');
   writeFile(clean, 'src/commented.vue', '<template><div /></template>\n<!-- <script setup lang="ts">history.replaceState({}, "");</script> -->\n');
   writeFile(clean, 'src/components/BackLink.vue', '<script setup lang="ts">\n// history.replaceState({}, "")\nconst hasBack = window.history.state !== null && Boolean(window.history.state?.back);\n</script>\n');
   writeFile(clean, 'src/features/legal/LegalView.vue', '<script setup lang="ts">\nwindow.history.replaceState(window.history.state, "", "#s1");\n</script>\n');

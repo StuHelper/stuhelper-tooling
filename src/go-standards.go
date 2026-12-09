@@ -141,6 +141,38 @@ func evalStringExpr(expr ast.Expr, consts map[string]string) (string, bool) {
 	}
 }
 
+// flattenStringConcat joins string literals/constants across `+` chains, substituting runtime
+// operands with a placeholder token so `"SELECT " + col + " FROM schools"` is detected.
+func flattenStringConcat(expr ast.Expr, consts map[string]string) (string, bool) {
+	if s, ok := evalStringExpr(expr, consts); ok {
+		return s, true
+	}
+	bin, ok := expr.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.ADD {
+		return "", false
+	}
+	var parts []string
+	hasString := false
+	var collect func(e ast.Expr)
+	collect = func(e ast.Expr) {
+		if b, isBin := e.(*ast.BinaryExpr); isBin && b.Op == token.ADD {
+			collect(b.X)
+			collect(b.Y)
+			return
+		}
+		if s, ok := evalStringExpr(e, consts); ok {
+			hasString = true
+			parts = append(parts, s)
+			return
+		}
+		parts = append(parts, "expr_col")
+	}
+	collect(bin)
+	if !hasString {
+		return "", false
+	}
+	return strings.Join(parts, ""), true
+}
 func isSelectorCall(call *ast.CallExpr, aliases map[string]bool, name string) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok || sel.Sel.Name != name {
@@ -575,6 +607,27 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 		}
 	}
 
+	stmtTerminates := func(st ast.Stmt) bool {
+		if st == nil {
+			return false
+		}
+		if blk, ok := st.(*ast.BlockStmt); ok {
+			if len(blk.List) == 0 {
+				return false
+			}
+			st = blk.List[len(blk.List)-1]
+		}
+		_, isRet := st.(*ast.ReturnStmt)
+		return isRet
+	}
+
+	caseTerminates := func(list []ast.Stmt) bool {
+		if len(list) == 0 {
+			return false
+		}
+		_, isRet := list[len(list)-1].(*ast.ReturnStmt)
+		return isRet
+	}
 	mergeTaint := func(dst, src map[string]bool) map[string]bool {
 		out := cloneBoolMap(dst)
 		for k, v := range src {
@@ -689,26 +742,46 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 			defer scope.pop()
 			walkStmt(s.Init)
 			walkExpr(s.Cond)
-			before := cloneBoolMap(taintedVars)
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
 			walkBlock(s.Body)
 			thenTaint := cloneBoolMap(taintedVars)
+			thenMarshaled := cloneBoolMap(marshaledArgKeys)
+			thenEnds := stmtTerminates(s.Body)
 			if s.Else != nil {
-				taintedVars = cloneBoolMap(before)
+				taintedVars = cloneBoolMap(beforeTaint)
+				marshaledArgKeys = cloneBoolMap(beforeMarshaled)
 				walkStmt(s.Else)
-				taintedVars = mergeTaint(thenTaint, taintedVars)
+				elseEnds := stmtTerminates(s.Else)
+				switch {
+				case thenEnds && !elseEnds:
+					// Keep only else state.
+				case !thenEnds && elseEnds:
+					taintedVars = thenTaint
+					marshaledArgKeys = thenMarshaled
+				default:
+					taintedVars = mergeTaint(thenTaint, taintedVars)
+					marshaledArgKeys = mergeTaint(thenMarshaled, marshaledArgKeys)
+				}
+			} else if thenEnds {
+				// Early-return then branch cannot reach statements after if.
+				taintedVars = beforeTaint
+				marshaledArgKeys = beforeMarshaled
 			} else {
-				// Without an else branch, a conditional overwrite cannot clear pre-existing taint on the fallthrough path.
-				taintedVars = mergeTaint(before, thenTaint)
+				taintedVars = mergeTaint(beforeTaint, thenTaint)
+				marshaledArgKeys = mergeTaint(beforeMarshaled, thenMarshaled)
 			}
 		case *ast.ForStmt:
 			scope.push()
 			defer scope.pop()
 			walkStmt(s.Init)
 			walkExpr(s.Cond)
-			before := cloneBoolMap(taintedVars)
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
 			walkBlock(s.Body)
 			walkStmt(s.Post)
-			taintedVars = mergeTaint(before, taintedVars)
+			taintedVars = mergeTaint(beforeTaint, taintedVars)
+			marshaledArgKeys = mergeTaint(beforeMarshaled, marshaledArgKeys)
 		case *ast.RangeStmt:
 			scope.push()
 			defer scope.pop()
@@ -721,16 +794,20 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 					scope.declare(id.Name, id.Pos())
 				}
 			}
-			before := cloneBoolMap(taintedVars)
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
 			walkBlock(s.Body)
-			taintedVars = mergeTaint(before, taintedVars)
+			taintedVars = mergeTaint(beforeTaint, taintedVars)
+			marshaledArgKeys = mergeTaint(beforeMarshaled, marshaledArgKeys)
 		case *ast.SwitchStmt:
 			scope.push()
 			defer scope.pop()
 			walkStmt(s.Init)
 			walkExpr(s.Tag)
-			before := cloneBoolMap(taintedVars)
-			merged := map[string]bool{}
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
+			mergedTaint := map[string]bool{}
+			mergedMarshaled := map[string]bool{}
 			hasDefault := false
 			if s.Body != nil {
 				for _, clause := range s.Body.List {
@@ -741,22 +818,30 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 					if len(cc.List) == 0 {
 						hasDefault = true
 					}
-					taintedVars = cloneBoolMap(before)
+					taintedVars = cloneBoolMap(beforeTaint)
+					marshaledArgKeys = cloneBoolMap(beforeMarshaled)
 					walkStmt(cc)
-					merged = mergeTaint(merged, taintedVars)
+					if !caseTerminates(cc.Body) {
+						mergedTaint = mergeTaint(mergedTaint, taintedVars)
+						mergedMarshaled = mergeTaint(mergedMarshaled, marshaledArgKeys)
+					}
 				}
 			}
 			if !hasDefault {
-				merged = mergeTaint(merged, before)
+				mergedTaint = mergeTaint(mergedTaint, beforeTaint)
+				mergedMarshaled = mergeTaint(mergedMarshaled, beforeMarshaled)
 			}
-			taintedVars = merged
+			taintedVars = mergedTaint
+			marshaledArgKeys = mergedMarshaled
 		case *ast.TypeSwitchStmt:
 			scope.push()
 			defer scope.pop()
 			walkStmt(s.Init)
 			walkStmt(s.Assign)
-			before := cloneBoolMap(taintedVars)
-			merged := map[string]bool{}
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
+			mergedTaint := map[string]bool{}
+			mergedMarshaled := map[string]bool{}
 			hasDefault := false
 			if s.Body != nil {
 				for _, clause := range s.Body.List {
@@ -767,15 +852,21 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 					if len(cc.List) == 0 {
 						hasDefault = true
 					}
-					taintedVars = cloneBoolMap(before)
+					taintedVars = cloneBoolMap(beforeTaint)
+					marshaledArgKeys = cloneBoolMap(beforeMarshaled)
 					walkStmt(cc)
-					merged = mergeTaint(merged, taintedVars)
+					if !caseTerminates(cc.Body) {
+						mergedTaint = mergeTaint(mergedTaint, taintedVars)
+						mergedMarshaled = mergeTaint(mergedMarshaled, marshaledArgKeys)
+					}
 				}
 			}
 			if !hasDefault {
-				merged = mergeTaint(merged, before)
+				mergedTaint = mergeTaint(mergedTaint, beforeTaint)
+				mergedMarshaled = mergeTaint(mergedMarshaled, beforeMarshaled)
 			}
-			taintedVars = merged
+			taintedVars = mergedTaint
+			marshaledArgKeys = mergedMarshaled
 		case *ast.CaseClause:
 			for _, e := range s.List {
 				walkExpr(e)
@@ -786,8 +877,10 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 				walkStmt(st)
 			}
 		case *ast.SelectStmt:
-			before := cloneBoolMap(taintedVars)
-			merged := map[string]bool{}
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
+			mergedTaint := map[string]bool{}
+			mergedMarshaled := map[string]bool{}
 			branchCount := 0
 			if s.Body != nil {
 				for _, clause := range s.Body.List {
@@ -796,15 +889,21 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 						continue
 					}
 					branchCount++
-					taintedVars = cloneBoolMap(before)
+					taintedVars = cloneBoolMap(beforeTaint)
+					marshaledArgKeys = cloneBoolMap(beforeMarshaled)
 					walkStmt(cc)
-					merged = mergeTaint(merged, taintedVars)
+					if !caseTerminates(cc.Body) {
+						mergedTaint = mergeTaint(mergedTaint, taintedVars)
+						mergedMarshaled = mergeTaint(mergedMarshaled, marshaledArgKeys)
+					}
 				}
 			}
 			if branchCount > 0 {
-				taintedVars = merged
+				taintedVars = mergedTaint
+				marshaledArgKeys = mergedMarshaled
 			} else {
-				taintedVars = before
+				taintedVars = beforeTaint
+				marshaledArgKeys = beforeMarshaled
 			}
 		case *ast.CommClause:
 			scope.push()
@@ -963,7 +1062,7 @@ func walkSqlc(node ast.Node, scope map[string]string, fmtAliases map[string]bool
 		}
 	case *ast.BinaryExpr:
 		if n.Op == token.ADD {
-			if s, ok := evalStringExpr(n, scope); ok && matchesRawSQL(s) {
+			if s, ok := flattenStringConcat(n, scope); ok && matchesRawSQL(s) {
 				pos := fset.Position(n.Pos())
 				*errs = append(*errs, fmt.Sprintf("GATE-GO-SQLC %s:%d: forbidden inline SQL expression in Go source; move static queries to sqlc or build dynamic filters with squirrel", rel, pos.Line))
 				return

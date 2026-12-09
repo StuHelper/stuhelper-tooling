@@ -416,7 +416,7 @@ const INSERT_OUTBOX_EVENTS_HEAD_RE = new RegExp(
   'i',
 );
 const TOP_LEVEL_FROM_LEGACY_RE = new RegExp(
-  `\\bFROM\\s+(?:ONLY\\s+)?(?:${SQL_IDENT}\\s*\\.\\s*)?(?:"(outbox|commerce_outbox|ops_alert_policy_outbox)"|(outbox|commerce_outbox|ops_alert_policy_outbox))(?=[\\s,;)]|$)`,
+  `\\b(?:FROM|JOIN)\\s+(?:ONLY\\s+)?(?:${SQL_IDENT}\\s*\\.\\s*)?(?:"(outbox|commerce_outbox|ops_alert_policy_outbox)"|(outbox|commerce_outbox|ops_alert_policy_outbox))(?=[\\s,;)]|$)`,
   'gi',
 );
 const LEGACY_OUTBOX_NAMES = new Set(['outbox', 'commerce_outbox', 'ops_alert_policy_outbox']);
@@ -619,7 +619,7 @@ function checkGoOutboxSql(root, importsPlatformOutbox, options = {}) {
  * so commented-out `<!-- <script>...</script> -->` blocks are ignored identically to Vue's compiler.
  */
 function extractVueScripts(content) {
-  const ast = parseVueTemplate(content);
+  const ast = parseVueTemplate(content, { parseMode: 'sfc' });
   const blocks = [];
   for (const child of ast.children ?? []) {
     if (child.type === VueNodeTypes.ELEMENT && child.tag === 'script') {
@@ -888,11 +888,13 @@ function checkFeQuery(root) {
     for (const code of scripts) {
       const ast = parseTsAst(code, r);
       const asyncNamespaceBindings = new Set();
+      const importedLocals = new Set();
       for (const node of ast.program.body) {
         if (node.type !== 'ImportDeclaration' || node.importKind === 'type') continue;
         const src = node.source?.value ?? '';
         for (const spec of node.specifiers) {
           if (spec.importKind === 'type') continue;
+          if (spec.local?.name) importedLocals.add(spec.local.name);
           const imported = spec.imported?.name ?? spec.imported?.value;
           if (imported === 'useAsync' || imported === 'usePaged') {
             errors.push(`GATE-FE-QUERY ${r}: forbidden import ${imported}; migrate to @tanstack/vue-query`);
@@ -904,6 +906,7 @@ function checkFeQuery(root) {
       }
 
       const topLevelDecls = new Set([
+        ...importedLocals,
         ...collectBlockDeclarations(ast.program.body),
         ...collectHoistedVars(ast.program),
       ]);
