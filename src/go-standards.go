@@ -1,0 +1,1279 @@
+//go:build ignore
+
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var (
+	// Match genuine SQL literals including "SELECT 1" / "SELECT now()", while avoiding English prose.
+	rawSelectRe  = regexp.MustCompile(`(?is)\bSELECT\s+(?:(?:\d+|true|false|null|\$\d+|current_timestamp)\b|now\s*\(\s*\)|\*(?:\s+FROM\b)?|(?:DISTINCT\s+)?(?:[a-zA-Z0-9_.*()"',:\[\]]+(?:\s+(?:AS\s+)?[a-zA-Z0-9_"]+)?(?:\s*,\s*[a-zA-Z0-9_.*()"',:\[\]]+(?:\s+(?:AS\s+)?[a-zA-Z0-9_"]+)?)*)\s+FROM\s+([a-zA-Z0-9_."]+))`)
+	rawOtherSQL  = regexp.MustCompile(`(?is)\b(?:INSERT\s+INTO\s+[a-zA-Z0-9_."]+|UPDATE\s+[a-zA-Z0-9_."]+\s+SET\b|DELETE\s+FROM\s+[a-zA-Z0-9_."]+|CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX|SCHEMA|FUNCTION)\b|ALTER\s+TABLE\s+[a-zA-Z0-9_."]+|DROP\s+TABLE\b)`)
+	sprintfSQLRe = regexp.MustCompile(`(?is)\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|ORDER\s+BY|WHERE\s+)\b`)
+	proseFromSet = map[string]bool{
+		"the": true, "a": true, "an": true, "this": true, "that": true,
+		"your": true, "our": true, "its": true, "any": true, "each": true,
+		"all": true, "one": true, "some": true, "my": true, "his": true,
+		"her": true, "their": true, "drop-down": true, "dropdown": true,
+	}
+	ignoredGoDirs = map[string]bool{
+		".git": true, "node_modules": true, "dist": true, ".tools": true,
+		"test-results": true, "playwright-report": true, "vendor": true,
+	}
+)
+
+type output struct {
+	Errors                []string `json:"errors"`
+	ImportsPlatformOutbox bool     `json:"imports_platform_outbox"`
+	UsesPlatformCache     bool     `json:"uses_platform_cache"`
+}
+
+func matchesRawSQL(s string) bool {
+	if rawOtherSQL.MatchString(s) {
+		return true
+	}
+	m := rawSelectRe.FindStringSubmatch(s)
+	if m == nil {
+		return false
+	}
+	// Only filter unquoted English prose targets like "Select a value from the ..."; quoted `"the"` is a valid SQL table.
+	if len(m) > 1 && m[1] != "" && !strings.HasPrefix(m[1], `"`) {
+		if proseFromSet[strings.ToLower(m[1])] {
+			return false
+		}
+	}
+	return true
+}
+
+func readModulePath(root string) string {
+	b, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "//") {
+			continue
+		}
+		if strings.HasPrefix(line, "module ") || strings.HasPrefix(line, "module\t") {
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "module"))
+			if idx := strings.Index(rest, "//"); idx >= 0 {
+				rest = strings.TrimSpace(rest[:idx])
+			}
+			if u, err := strconv.Unquote(rest); err == nil {
+				return u
+			}
+			fields := strings.Fields(rest)
+			if len(fields) >= 1 {
+				if u, err := strconv.Unquote(fields[0]); err == nil {
+					return u
+				}
+				return fields[0]
+			}
+		}
+	}
+	return ""
+}
+
+func isProdGo(rel string) bool {
+	if !strings.HasSuffix(rel, ".go") {
+		return false
+	}
+	if strings.HasSuffix(rel, "_test.go") || strings.HasSuffix(rel, ".gen.go") || strings.HasSuffix(rel, ".sql.go") {
+		return false
+	}
+	return true
+}
+
+func importLocalName(spec *ast.ImportSpec, pathVal string) string {
+	if spec.Name != nil {
+		return spec.Name.Name
+	}
+	idx := strings.LastIndex(pathVal, "/")
+	if idx >= 0 {
+		return pathVal[idx+1:]
+	}
+	return pathVal
+}
+
+func evalStringExpr(expr ast.Expr, consts map[string]string) (string, bool) {
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.STRING {
+			return "", false
+		}
+		v := constant.MakeFromLiteral(e.Value, token.STRING, 0)
+		if v.Kind() == constant.String {
+			return constant.StringVal(v), true
+		}
+		s, err := strconv.Unquote(e.Value)
+		return s, err == nil
+	case *ast.Ident:
+		s, ok := consts[e.Name]
+		return s, ok
+	case *ast.ParenExpr:
+		return evalStringExpr(e.X, consts)
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return "", false
+		}
+		l, lok := evalStringExpr(e.X, consts)
+		r, rok := evalStringExpr(e.Y, consts)
+		if lok && rok {
+			return l + r, true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+// flattenStringConcat joins string literals/constants across `+` chains, substituting runtime
+// operands with a placeholder token so `"SELECT " + col + " FROM schools"` is detected.
+func flattenStringConcat(expr ast.Expr, consts map[string]string) (string, bool) {
+	if s, ok := evalStringExpr(expr, consts); ok {
+		return s, true
+	}
+	bin, ok := expr.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.ADD {
+		return "", false
+	}
+	var parts []string
+	hasString := false
+	var collect func(e ast.Expr)
+	collect = func(e ast.Expr) {
+		if b, isBin := e.(*ast.BinaryExpr); isBin && b.Op == token.ADD {
+			collect(b.X)
+			collect(b.Y)
+			return
+		}
+		if s, ok := evalStringExpr(e, consts); ok {
+			hasString = true
+			parts = append(parts, s)
+			return
+		}
+		parts = append(parts, "expr_col")
+	}
+	collect(bin)
+	if !hasString {
+		return "", false
+	}
+	return strings.Join(parts, ""), true
+}
+func isSelectorCall(call *ast.CallExpr, aliases map[string]bool, name string) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && aliases[id.Name]
+}
+
+// packageCallIdent returns the package identifier name for calls including generic instantiations like cache.New[K, V](...).
+func packageCallIdent(call *ast.CallExpr) (string, bool) {
+	fun := call.Fun
+	for {
+		switch f := fun.(type) {
+		case *ast.IndexExpr:
+			fun = f.X
+		case *ast.IndexListExpr:
+			fun = f.X
+		case *ast.ParenExpr:
+			fun = f.X
+		default:
+			sel, ok := fun.(*ast.SelectorExpr)
+			if !ok {
+				return "", false
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if !ok {
+				return "", false
+			}
+			return id.Name, true
+		}
+	}
+}
+
+func collectFieldNames(fl *ast.FieldList) []string {
+	if fl == nil {
+		return nil
+	}
+	var out []string
+	for _, field := range fl.List {
+		for _, name := range field.Names {
+			if name.Name != "" && name.Name != "_" {
+				out = append(out, name.Name)
+			}
+		}
+	}
+	return out
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// hasUnshadowedPackageCall verifies a genuine runtime call against an imported package alias (not shadowed by params/locals).
+func hasUnshadowedPackageCall(f *ast.File, aliases map[string]bool) bool {
+	if len(aliases) == 0 {
+		return false
+	}
+	found := false
+	var walk func(node ast.Node, shadowed map[string]bool)
+	walk = func(node ast.Node, shadowed map[string]bool) {
+		if node == nil || found {
+			return
+		}
+		switch n := node.(type) {
+		case *ast.ImportSpec:
+			return
+		case *ast.File:
+			for _, d := range n.Decls {
+				walk(d, shadowed)
+			}
+		case *ast.FuncDecl:
+			child := cloneBoolMap(shadowed)
+			for _, name := range collectFieldNames(n.Recv) {
+				child[name] = true
+			}
+			if n.Type != nil {
+				for _, name := range collectFieldNames(n.Type.Params) {
+					child[name] = true
+				}
+				for _, name := range collectFieldNames(n.Type.Results) {
+					child[name] = true
+				}
+			}
+			walk(n.Body, child)
+		case *ast.FuncLit:
+			child := cloneBoolMap(shadowed)
+			if n.Type != nil {
+				for _, name := range collectFieldNames(n.Type.Params) {
+					child[name] = true
+				}
+				for _, name := range collectFieldNames(n.Type.Results) {
+					child[name] = true
+				}
+			}
+			walk(n.Body, child)
+		case *ast.BlockStmt:
+			child := cloneBoolMap(shadowed)
+			for _, st := range n.List {
+				walk(st, child)
+			}
+		case *ast.DeclStmt:
+			walk(n.Decl, shadowed)
+		case *ast.GenDecl:
+			if n.Tok == token.TYPE {
+				return
+			}
+			for _, spec := range n.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for _, v := range vs.Values {
+					walk(v, shadowed)
+				}
+				for _, name := range vs.Names {
+					if name.Name != "_" {
+						shadowed[name.Name] = true
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			for _, rhs := range n.Rhs {
+				walk(rhs, shadowed)
+			}
+			if n.Tok == token.DEFINE {
+				for _, lhs := range n.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						shadowed[id.Name] = true
+					}
+				}
+			}
+		case *ast.IfStmt:
+			child := cloneBoolMap(shadowed)
+			walk(n.Init, child)
+			walk(n.Cond, child)
+			walk(n.Body, child)
+			walk(n.Else, child)
+		case *ast.ForStmt:
+			child := cloneBoolMap(shadowed)
+			walk(n.Init, child)
+			walk(n.Cond, child)
+			walk(n.Post, child)
+			walk(n.Body, child)
+		case *ast.RangeStmt:
+			child := cloneBoolMap(shadowed)
+			walk(n.X, child)
+			if n.Tok == token.DEFINE {
+				if id, ok := n.Key.(*ast.Ident); ok && id.Name != "_" {
+					child[id.Name] = true
+				}
+				if id, ok := n.Value.(*ast.Ident); ok && id.Name != "_" {
+					child[id.Name] = true
+				}
+			}
+			walk(n.Body, child)
+		case *ast.SwitchStmt:
+			child := cloneBoolMap(shadowed)
+			walk(n.Init, child)
+			walk(n.Tag, child)
+			walk(n.Body, child)
+		case *ast.TypeSwitchStmt:
+			child := cloneBoolMap(shadowed)
+			walk(n.Init, child)
+			walk(n.Assign, child)
+			walk(n.Body, child)
+		case *ast.CallExpr:
+			if pkg, ok := packageCallIdent(n); ok && aliases[pkg] && !shadowed[pkg] {
+				found = true
+				return
+			}
+			walk(n.Fun, shadowed)
+			for _, arg := range n.Args {
+				walk(arg, shadowed)
+			}
+		default:
+			ast.Inspect(node, func(child ast.Node) bool {
+				if found || child == nil || child == node {
+					return !found
+				}
+				switch child.(type) {
+				case *ast.BlockStmt, *ast.FuncLit, *ast.GenDecl, *ast.AssignStmt, *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.CallExpr:
+					walk(child, shadowed)
+					return false
+				}
+				return true
+			})
+		}
+	}
+	walk(f, map[string]bool{})
+	return found
+}
+
+// Lexical scope stack for tracking distinct variable bindings across nested blocks.
+type bindingScope struct {
+	frames []map[string]string
+}
+
+func newBindingScope() *bindingScope {
+	return &bindingScope{frames: []map[string]string{{}}}
+}
+
+func (s *bindingScope) push() {
+	s.frames = append(s.frames, map[string]string{})
+}
+
+func (s *bindingScope) pop() {
+	if len(s.frames) > 1 {
+		s.frames = s.frames[:len(s.frames)-1]
+	}
+}
+
+func (s *bindingScope) declare(name string, pos token.Pos) string {
+	if name == "" || name == "_" {
+		return ""
+	}
+	id := fmt.Sprintf("%s@%d", name, int(pos))
+	s.frames[len(s.frames)-1][name] = id
+	return id
+}
+
+func (s *bindingScope) lookup(name string) string {
+	for i := len(s.frames) - 1; i >= 0; i-- {
+		if id, ok := s.frames[i][name]; ok {
+			return id
+		}
+	}
+	return "outer:" + name
+}
+
+func (s *bindingScope) exprKey(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return s.lookup(e.Name)
+	case *ast.SelectorExpr:
+		if base := s.exprKey(e.X); base != "" {
+			return base + "." + e.Sel.Name
+		}
+	case *ast.UnaryExpr:
+		return s.exprKey(e.X)
+	case *ast.StarExpr:
+		return s.exprKey(e.X)
+	case *ast.ParenExpr:
+		return s.exprKey(e.X)
+	}
+	return ""
+}
+
+func (s *bindingScope) rootIdentID(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		if e.Name == "_" {
+			return ""
+		}
+		return s.lookup(e.Name)
+	case *ast.SelectorExpr:
+		return s.rootIdentID(e.X)
+	case *ast.IndexExpr:
+		return s.rootIdentID(e.X)
+	case *ast.StarExpr:
+		return s.rootIdentID(e.X)
+	case *ast.ParenExpr:
+		return s.rootIdentID(e.X)
+	}
+	return ""
+}
+
+func (s *bindingScope) collectIds(node ast.Node) map[string]bool {
+	out := map[string]bool{}
+	if node == nil {
+		return out
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			out[s.lookup(id.Name)] = true
+		}
+		return true
+	})
+	return out
+}
+
+func (s *bindingScope) collectExprKeys(node ast.Node) map[string]bool {
+	out := map[string]bool{}
+	if node == nil {
+		return out
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		if e, ok := n.(ast.Expr); ok {
+			if k := s.exprKey(e); k != "" {
+				out[k] = true
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// checkDoubleMarshal performs flow-sensitive, lexically scoped taint analysis within a function body.
+//   - Tracks json.Marshal results across short declarations (`:=`), `var` declarations, reassignments,
+//     and struct field assignments (`opts.ETagRevision = rev`).
+//   - Clears taint when a variable is overwritten with an untainted value (`rev = "7"`).
+func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAliases, transportAliases map[string]bool, rel string, fset *token.FileSet) []string {
+	if body == nil {
+		return nil
+	}
+	scope := newBindingScope()
+	for _, fl := range []*ast.FieldList{recv, params} {
+		if fl == nil {
+			continue
+		}
+		for _, field := range fl.List {
+			for _, name := range field.Names {
+				scope.declare(name.Name, name.Pos())
+			}
+		}
+	}
+
+	marshaledArgKeys := map[string]bool{}
+	taintedVars := map[string]bool{}
+	var errs []string
+
+	exprIsTainted := func(e ast.Expr) bool {
+		if e == nil {
+			return false
+		}
+		for id := range scope.collectIds(e) {
+			if taintedVars[id] {
+				return true
+			}
+		}
+		return false
+	}
+
+	var walkStmt func(stmt ast.Stmt)
+	var walkExpr func(expr ast.Expr)
+
+	walkExpr = func(expr ast.Expr) {
+		if expr == nil {
+			return
+		}
+		ast.Inspect(expr, func(n ast.Node) bool {
+			if _, ok := n.(*ast.FuncLit); ok {
+				return false
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if isSelectorCall(call, jsonAliases, "Marshal") && len(call.Args) >= 1 {
+				if k := scope.exprKey(call.Args[0]); k != "" {
+					marshaledArgKeys[k] = true
+				}
+			}
+			isCond := false
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "RespondConditionalJSON" {
+				if id, ok := sel.X.(*ast.Ident); ok && (len(transportAliases) == 0 || transportAliases[id.Name]) {
+					isCond = true
+				}
+			} else if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "RespondConditionalJSON" {
+				isCond = true
+			}
+			if isCond {
+				usedKeys := scope.collectExprKeys(call)
+				usedIDs := scope.collectIds(call)
+				overlap := false
+				for k := range marshaledArgKeys {
+					if usedKeys[k] {
+						overlap = true
+						break
+					}
+				}
+				if !overlap {
+					for v := range taintedVars {
+						if usedIDs[v] {
+							overlap = true
+							break
+						}
+					}
+				}
+				if overlap {
+					pos := fset.Position(call.Pos())
+					errs = append(errs, fmt.Sprintf("GATE-GO-ETAG %s:%d: forbidden json.Marshal before RespondConditionalJSON (double serialization); use RespondConditionalRevision or RespondConditionalBytes", rel, pos.Line))
+				}
+			}
+			return true
+		})
+	}
+
+	walkBlock := func(blk *ast.BlockStmt) {
+		if blk == nil {
+			return
+		}
+		scope.push()
+		defer scope.pop()
+		for _, st := range blk.List {
+			walkStmt(st)
+		}
+	}
+
+	applyWrite := func(lhs ast.Expr, isDefine bool, rhsTainted bool) {
+		if id, ok := lhs.(*ast.Ident); ok {
+			if id.Name == "_" {
+				return
+			}
+			var targetID string
+			if isDefine {
+				if existing, exists := scope.frames[len(scope.frames)-1][id.Name]; exists {
+					targetID = existing
+				} else {
+					targetID = scope.declare(id.Name, id.Pos())
+				}
+			} else {
+				targetID = scope.lookup(id.Name)
+			}
+			if rhsTainted {
+				taintedVars[targetID] = true
+			} else {
+				// Overwriting the whole variable unconditionally clears previous taint.
+				delete(taintedVars, targetID)
+			}
+			return
+		}
+		// Field or index assignment (e.g. opts.ETagRevision = rev): propagate taint to the base container.
+		if rhsTainted {
+			if rootID := scope.rootIdentID(lhs); rootID != "" {
+				taintedVars[rootID] = true
+			}
+		}
+	}
+
+	stmtTerminates := func(st ast.Stmt) bool {
+		if st == nil {
+			return false
+		}
+		if blk, ok := st.(*ast.BlockStmt); ok {
+			if len(blk.List) == 0 {
+				return false
+			}
+			st = blk.List[len(blk.List)-1]
+		}
+		_, isRet := st.(*ast.ReturnStmt)
+		return isRet
+	}
+
+	caseTerminates := func(list []ast.Stmt) bool {
+		if len(list) == 0 {
+			return false
+		}
+		_, isRet := list[len(list)-1].(*ast.ReturnStmt)
+		return isRet
+	}
+	mergeTaint := func(dst, src map[string]bool) map[string]bool {
+		out := cloneBoolMap(dst)
+		for k, v := range src {
+			if v {
+				out[k] = true
+			}
+		}
+		return out
+	}
+
+	walkStmt = func(stmt ast.Stmt) {
+		if stmt == nil {
+			return
+		}
+		switch s := stmt.(type) {
+		case *ast.BlockStmt:
+			walkBlock(s)
+		case *ast.DeclStmt:
+			gd, ok := s.Decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				return
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for _, v := range vs.Values {
+					walkExpr(v)
+				}
+				if len(vs.Values) == 1 && len(vs.Names) >= 1 {
+					v := vs.Values[0]
+					isMarshal := false
+					if call, ok := v.(*ast.CallExpr); ok && isSelectorCall(call, jsonAliases, "Marshal") {
+						isMarshal = true
+					}
+					vTainted := isMarshal || exprIsTainted(v)
+					for idx, name := range vs.Names {
+						id := scope.declare(name.Name, name.Pos())
+						if id == "" {
+							continue
+						}
+						if idx == 0 && vTainted {
+							taintedVars[id] = true
+						}
+					}
+				} else {
+					rhsTainted := make([]bool, len(vs.Values))
+					for idx, v := range vs.Values {
+						isMarshal := false
+						if call, ok := v.(*ast.CallExpr); ok && isSelectorCall(call, jsonAliases, "Marshal") {
+							isMarshal = true
+						}
+						rhsTainted[idx] = isMarshal || exprIsTainted(v)
+					}
+					for idx, name := range vs.Names {
+						id := scope.declare(name.Name, name.Pos())
+						if id == "" || idx >= len(rhsTainted) {
+							continue
+						}
+						if rhsTainted[idx] {
+							taintedVars[id] = true
+						}
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			// Evaluate ALL RHS expressions before applying ANY LHS writes (Go parallel assignment semantics).
+			for _, rhs := range s.Rhs {
+				walkExpr(rhs)
+			}
+			isDef := s.Tok == token.DEFINE
+			if len(s.Rhs) == 1 && len(s.Lhs) >= 1 {
+				rhs := s.Rhs[0]
+				isMarshal := false
+				if call, ok := rhs.(*ast.CallExpr); ok && isSelectorCall(call, jsonAliases, "Marshal") {
+					isMarshal = true
+				}
+				t0 := isMarshal || exprIsTainted(rhs)
+				tRest := exprIsTainted(rhs)
+				for idx, lhs := range s.Lhs {
+					if idx == 0 {
+						applyWrite(lhs, isDef, t0)
+					} else {
+						applyWrite(lhs, isDef, tRest)
+					}
+				}
+			} else {
+				rhsTainted := make([]bool, len(s.Rhs))
+				for idx, rhs := range s.Rhs {
+					isMarshal := false
+					if call, ok := rhs.(*ast.CallExpr); ok && isSelectorCall(call, jsonAliases, "Marshal") {
+						isMarshal = true
+					}
+					rhsTainted[idx] = isMarshal || exprIsTainted(rhs)
+				}
+				for idx, lhs := range s.Lhs {
+					if idx >= len(rhsTainted) {
+						continue
+					}
+					applyWrite(lhs, isDef, rhsTainted[idx])
+				}
+			}
+		case *ast.ExprStmt:
+			walkExpr(s.X)
+		case *ast.ReturnStmt:
+			for _, r := range s.Results {
+				walkExpr(r)
+			}
+		case *ast.IfStmt:
+			scope.push()
+			defer scope.pop()
+			walkStmt(s.Init)
+			walkExpr(s.Cond)
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
+			walkBlock(s.Body)
+			thenTaint := cloneBoolMap(taintedVars)
+			thenMarshaled := cloneBoolMap(marshaledArgKeys)
+			thenEnds := stmtTerminates(s.Body)
+			if s.Else != nil {
+				taintedVars = cloneBoolMap(beforeTaint)
+				marshaledArgKeys = cloneBoolMap(beforeMarshaled)
+				walkStmt(s.Else)
+				elseEnds := stmtTerminates(s.Else)
+				switch {
+				case thenEnds && !elseEnds:
+					// Keep only else state.
+				case !thenEnds && elseEnds:
+					taintedVars = thenTaint
+					marshaledArgKeys = thenMarshaled
+				default:
+					taintedVars = mergeTaint(thenTaint, taintedVars)
+					marshaledArgKeys = mergeTaint(thenMarshaled, marshaledArgKeys)
+				}
+			} else if thenEnds {
+				// Early-return then branch cannot reach statements after if.
+				taintedVars = beforeTaint
+				marshaledArgKeys = beforeMarshaled
+			} else {
+				taintedVars = mergeTaint(beforeTaint, thenTaint)
+				marshaledArgKeys = mergeTaint(beforeMarshaled, thenMarshaled)
+			}
+		case *ast.ForStmt:
+			scope.push()
+			defer scope.pop()
+			walkStmt(s.Init)
+			walkExpr(s.Cond)
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
+			walkBlock(s.Body)
+			walkStmt(s.Post)
+			taintedVars = mergeTaint(beforeTaint, taintedVars)
+			marshaledArgKeys = mergeTaint(beforeMarshaled, marshaledArgKeys)
+		case *ast.RangeStmt:
+			scope.push()
+			defer scope.pop()
+			walkExpr(s.X)
+			if s.Tok == token.DEFINE {
+				if id, ok := s.Key.(*ast.Ident); ok {
+					scope.declare(id.Name, id.Pos())
+				}
+				if id, ok := s.Value.(*ast.Ident); ok {
+					scope.declare(id.Name, id.Pos())
+				}
+			}
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
+			walkBlock(s.Body)
+			taintedVars = mergeTaint(beforeTaint, taintedVars)
+			marshaledArgKeys = mergeTaint(beforeMarshaled, marshaledArgKeys)
+		case *ast.SwitchStmt:
+			scope.push()
+			defer scope.pop()
+			walkStmt(s.Init)
+			walkExpr(s.Tag)
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
+			mergedTaint := map[string]bool{}
+			mergedMarshaled := map[string]bool{}
+			hasDefault := false
+			if s.Body != nil {
+				for _, clause := range s.Body.List {
+					cc, ok := clause.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					if len(cc.List) == 0 {
+						hasDefault = true
+					}
+					taintedVars = cloneBoolMap(beforeTaint)
+					marshaledArgKeys = cloneBoolMap(beforeMarshaled)
+					walkStmt(cc)
+					if !caseTerminates(cc.Body) {
+						mergedTaint = mergeTaint(mergedTaint, taintedVars)
+						mergedMarshaled = mergeTaint(mergedMarshaled, marshaledArgKeys)
+					}
+				}
+			}
+			if !hasDefault {
+				mergedTaint = mergeTaint(mergedTaint, beforeTaint)
+				mergedMarshaled = mergeTaint(mergedMarshaled, beforeMarshaled)
+			}
+			taintedVars = mergedTaint
+			marshaledArgKeys = mergedMarshaled
+		case *ast.TypeSwitchStmt:
+			scope.push()
+			defer scope.pop()
+			walkStmt(s.Init)
+			walkStmt(s.Assign)
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
+			mergedTaint := map[string]bool{}
+			mergedMarshaled := map[string]bool{}
+			hasDefault := false
+			if s.Body != nil {
+				for _, clause := range s.Body.List {
+					cc, ok := clause.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					if len(cc.List) == 0 {
+						hasDefault = true
+					}
+					taintedVars = cloneBoolMap(beforeTaint)
+					marshaledArgKeys = cloneBoolMap(beforeMarshaled)
+					walkStmt(cc)
+					if !caseTerminates(cc.Body) {
+						mergedTaint = mergeTaint(mergedTaint, taintedVars)
+						mergedMarshaled = mergeTaint(mergedMarshaled, marshaledArgKeys)
+					}
+				}
+			}
+			if !hasDefault {
+				mergedTaint = mergeTaint(mergedTaint, beforeTaint)
+				mergedMarshaled = mergeTaint(mergedMarshaled, beforeMarshaled)
+			}
+			taintedVars = mergedTaint
+			marshaledArgKeys = mergedMarshaled
+		case *ast.CaseClause:
+			for _, e := range s.List {
+				walkExpr(e)
+			}
+			scope.push()
+			defer scope.pop()
+			for _, st := range s.Body {
+				walkStmt(st)
+			}
+		case *ast.SelectStmt:
+			beforeTaint := cloneBoolMap(taintedVars)
+			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
+			mergedTaint := map[string]bool{}
+			mergedMarshaled := map[string]bool{}
+			branchCount := 0
+			if s.Body != nil {
+				for _, clause := range s.Body.List {
+					cc, ok := clause.(*ast.CommClause)
+					if !ok {
+						continue
+					}
+					branchCount++
+					taintedVars = cloneBoolMap(beforeTaint)
+					marshaledArgKeys = cloneBoolMap(beforeMarshaled)
+					walkStmt(cc)
+					if !caseTerminates(cc.Body) {
+						mergedTaint = mergeTaint(mergedTaint, taintedVars)
+						mergedMarshaled = mergeTaint(mergedMarshaled, marshaledArgKeys)
+					}
+				}
+			}
+			if branchCount > 0 {
+				taintedVars = mergedTaint
+				marshaledArgKeys = mergedMarshaled
+			} else {
+				taintedVars = beforeTaint
+				marshaledArgKeys = beforeMarshaled
+			}
+		case *ast.CommClause:
+			scope.push()
+			defer scope.pop()
+			walkStmt(s.Comm)
+			for _, st := range s.Body {
+				walkStmt(st)
+			}
+		case *ast.DeferStmt:
+			walkExpr(s.Call)
+		case *ast.GoStmt:
+			walkExpr(s.Call)
+		case *ast.LabeledStmt:
+			walkStmt(s.Stmt)
+		}
+	}
+
+	walkBlock(body)
+	return errs
+}
+
+func cloneMap(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// walkSqlc performs lexically scoped constant tracking (including parameter shadowing) while checking SQL.
+func walkSqlc(node ast.Node, scope map[string]string, fmtAliases map[string]bool, rel string, fset *token.FileSet, errs *[]string) {
+	if node == nil {
+		return
+	}
+	switch n := node.(type) {
+	case *ast.ImportSpec:
+		return
+	case *ast.File:
+		for _, decl := range n.Decls {
+			walkSqlc(decl, scope, fmtAliases, rel, fset, errs)
+		}
+	case *ast.FuncDecl:
+		if n.Body != nil {
+			child := cloneMap(scope)
+			for _, name := range collectFieldNames(n.Recv) {
+				delete(child, name)
+			}
+			if n.Type != nil {
+				for _, name := range collectFieldNames(n.Type.Params) {
+					delete(child, name)
+				}
+				for _, name := range collectFieldNames(n.Type.Results) {
+					delete(child, name)
+				}
+			}
+			walkSqlc(n.Body, child, fmtAliases, rel, fset, errs)
+		}
+	case *ast.FuncLit:
+		if n.Body != nil {
+			child := cloneMap(scope)
+			if n.Type != nil {
+				for _, name := range collectFieldNames(n.Type.Params) {
+					delete(child, name)
+				}
+				for _, name := range collectFieldNames(n.Type.Results) {
+					delete(child, name)
+				}
+			}
+			walkSqlc(n.Body, child, fmtAliases, rel, fset, errs)
+		}
+	case *ast.IfStmt:
+		child := cloneMap(scope)
+		walkSqlc(n.Init, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Cond, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Body, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Else, child, fmtAliases, rel, fset, errs)
+	case *ast.ForStmt:
+		child := cloneMap(scope)
+		walkSqlc(n.Init, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Cond, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Post, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Body, child, fmtAliases, rel, fset, errs)
+	case *ast.RangeStmt:
+		child := cloneMap(scope)
+		walkSqlc(n.X, child, fmtAliases, rel, fset, errs)
+		if n.Tok == token.DEFINE {
+			if id, ok := n.Key.(*ast.Ident); ok {
+				delete(child, id.Name)
+			}
+			if id, ok := n.Value.(*ast.Ident); ok {
+				delete(child, id.Name)
+			}
+		}
+		walkSqlc(n.Body, child, fmtAliases, rel, fset, errs)
+	case *ast.SwitchStmt:
+		child := cloneMap(scope)
+		walkSqlc(n.Init, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Tag, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Body, child, fmtAliases, rel, fset, errs)
+	case *ast.TypeSwitchStmt:
+		child := cloneMap(scope)
+		walkSqlc(n.Init, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Assign, child, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Body, child, fmtAliases, rel, fset, errs)
+	case *ast.BlockStmt:
+		child := cloneMap(scope)
+		for _, st := range n.List {
+			walkSqlc(st, child, fmtAliases, rel, fset, errs)
+		}
+	case *ast.GenDecl:
+		for _, spec := range n.Specs {
+			walkSqlc(spec, scope, fmtAliases, rel, fset, errs)
+		}
+	case *ast.ValueSpec:
+		for i, name := range n.Names {
+			if i < len(n.Values) {
+				walkSqlc(n.Values[i], scope, fmtAliases, rel, fset, errs)
+				if s, ok := evalStringExpr(n.Values[i], scope); ok {
+					scope[name.Name] = s
+				} else {
+					delete(scope, name.Name)
+				}
+			} else {
+				delete(scope, name.Name)
+			}
+		}
+	case *ast.DeclStmt:
+		walkSqlc(n.Decl, scope, fmtAliases, rel, fset, errs)
+	case *ast.AssignStmt:
+		for _, rhs := range n.Rhs {
+			walkSqlc(rhs, scope, fmtAliases, rel, fset, errs)
+		}
+		for i, lhs := range n.Lhs {
+			if id, ok := lhs.(*ast.Ident); ok {
+				if i < len(n.Rhs) {
+					if s, ok := evalStringExpr(n.Rhs[i], scope); ok {
+						scope[id.Name] = s
+					} else {
+						delete(scope, id.Name)
+					}
+				} else {
+					delete(scope, id.Name)
+				}
+			}
+		}
+	case *ast.CallExpr:
+		if isSelectorCall(n, fmtAliases, "Sprintf") && len(n.Args) >= 1 {
+			if s, ok := evalStringExpr(n.Args[0], scope); ok && sprintfSQLRe.MatchString(s) {
+				pos := fset.Position(n.Pos())
+				*errs = append(*errs, fmt.Sprintf("GATE-GO-SQLC %s:%d: forbidden fmt.Sprintf SQL construction; use sqlc or Masterminds/squirrel", rel, pos.Line))
+			}
+		}
+		walkSqlc(n.Fun, scope, fmtAliases, rel, fset, errs)
+		for _, arg := range n.Args {
+			walkSqlc(arg, scope, fmtAliases, rel, fset, errs)
+		}
+	case *ast.BinaryExpr:
+		if n.Op == token.ADD {
+			if s, ok := flattenStringConcat(n, scope); ok && matchesRawSQL(s) {
+				pos := fset.Position(n.Pos())
+				*errs = append(*errs, fmt.Sprintf("GATE-GO-SQLC %s:%d: forbidden inline SQL expression in Go source; move static queries to sqlc or build dynamic filters with squirrel", rel, pos.Line))
+				return
+			}
+		}
+		walkSqlc(n.X, scope, fmtAliases, rel, fset, errs)
+		walkSqlc(n.Y, scope, fmtAliases, rel, fset, errs)
+	case *ast.BasicLit:
+		if n.Kind == token.STRING {
+			if s, ok := evalStringExpr(n, scope); ok && matchesRawSQL(s) {
+				pos := fset.Position(n.Pos())
+				*errs = append(*errs, fmt.Sprintf("GATE-GO-SQLC %s:%d: forbidden inline SQL literal in Go source; move static queries to sqlc or build dynamic filters with squirrel", rel, pos.Line))
+			}
+		}
+	default:
+		ast.Inspect(node, func(child ast.Node) bool {
+			if child == nil || child == node {
+				return true
+			}
+			switch child.(type) {
+			case *ast.BlockStmt, *ast.FuncLit, *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.ValueSpec, *ast.AssignStmt, *ast.CallExpr, *ast.BinaryExpr, *ast.BasicLit:
+				walkSqlc(child, scope, fmtAliases, rel, fset, errs)
+				return false
+			}
+			return true
+		})
+	}
+}
+
+func main() {
+	rootFlag := flag.String("root", ".", "repository root")
+	gatesFlag := flag.String("gates", "", "comma-separated Go gates")
+	flag.Parse()
+
+	absRoot, err := filepath.Abs(*rootFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid root path: %v\n", err)
+		os.Exit(2)
+	}
+	root, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "root directory not accessible: %v\n", err)
+		os.Exit(2)
+	}
+	info, statErr := os.Stat(root)
+	if statErr != nil || !info.IsDir() {
+		fmt.Fprintf(os.Stderr, "root directory not accessible: %s\n", root)
+		os.Exit(2)
+	}
+
+	gateSet := map[string]bool{}
+	for _, g := range strings.Split(*gatesFlag, ",") {
+		g = strings.TrimSpace(g)
+		if g != "" {
+			gateSet[g] = true
+		}
+	}
+
+	modPath := readModulePath(root)
+	isPlatform := modPath == "github.com/StuHelper/stuhelper-platform"
+	out := output{Errors: []string{}}
+	fset := token.NewFileSet()
+
+	pkgConsts := map[string]map[string]string{}
+	type parsedFile struct {
+		rel  string
+		dir  string
+		file *ast.File
+	}
+	var parsedFiles []parsedFile
+
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != root && ignoredGoDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		relPath, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		relPath = filepath.ToSlash(relPath)
+		if !isProdGo(relPath) {
+			return nil
+		}
+		f, parseErr := parser.ParseFile(fset, p, nil, 0)
+		if parseErr != nil {
+			out.Errors = append(out.Errors, fmt.Sprintf("GO-PARSE %s: %v", relPath, parseErr))
+			return nil
+		}
+		dir := filepath.Dir(relPath)
+		if pkgConsts[dir] == nil {
+			pkgConsts[dir] = map[string]string{}
+		}
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, name := range vs.Names {
+					if i < len(vs.Values) {
+						if s, ok := evalStringExpr(vs.Values[i], pkgConsts[dir]); ok {
+							pkgConsts[dir][name.Name] = s
+						}
+					}
+				}
+			}
+		}
+		parsedFiles = append(parsedFiles, parsedFile{rel: relPath, dir: dir, file: f})
+		return nil
+	})
+	if walkErr != nil {
+		fmt.Fprintf(os.Stderr, "walk failed: %v\n", walkErr)
+		os.Exit(2)
+	}
+
+	for _, pf := range parsedFiles {
+		f := pf.file
+		rel := pf.rel
+		consts := pkgConsts[pf.dir]
+
+		fmtAliases := map[string]bool{}
+		jsonAliases := map[string]bool{}
+		transportAliases := map[string]bool{}
+		cacheAliases := map[string]bool{}
+
+		for _, imp := range f.Imports {
+			impPath, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			local := importLocalName(imp, impPath)
+			switch impPath {
+			case "database/sql", "github.com/jackc/pgx/v5/stdlib":
+				if gateSet["go-pgxpool"] {
+					isPlatformMigrate := isPlatform && strings.HasPrefix(rel, "migrate/") && !strings.Contains(strings.TrimPrefix(rel, "migrate/"), "/")
+					if !isPlatformMigrate {
+						pos := fset.Position(imp.Pos())
+						out.Errors = append(out.Errors, fmt.Sprintf("GATE-GO-PGXPOOL %s:%d: forbidden import %q; use github.com/jackc/pgx/v5/pgxpool directly", rel, pos.Line, impPath))
+					}
+				}
+			case "fmt":
+				if local != "_" && local != "." {
+					fmtAliases[local] = true
+				}
+			case "encoding/json":
+				if local != "_" && local != "." {
+					jsonAliases[local] = true
+				}
+			case "github.com/StuHelper/stuhelper-platform/transport":
+				if local != "_" && local != "." {
+					transportAliases[local] = true
+				}
+			case "github.com/StuHelper/stuhelper-platform/outbox":
+				out.ImportsPlatformOutbox = true
+			case "github.com/StuHelper/stuhelper-platform/cache":
+				if local != "_" && local != "." {
+					cacheAliases[local] = true
+				}
+			}
+		}
+
+		if gateSet["go-outbox"] {
+			ast.Inspect(f, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name == "DiagnosticHook" {
+					pos := fset.Position(id.Pos())
+					out.Errors = append(out.Errors, fmt.Sprintf("GATE-GO-OUTBOX %s:%d: forbidden private DiagnosticHook; use OpenTelemetry Go SDK", rel, pos.Line))
+					return false
+				}
+				return true
+			})
+		}
+
+		if gateSet["go-etag"] {
+			if hasUnshadowedPackageCall(f, cacheAliases) {
+				out.UsesPlatformCache = true
+			}
+			inHTTP := strings.Contains(rel, "httpapi/") || strings.Contains(rel, "app/")
+			if inHTTP {
+				ast.Inspect(f, func(n ast.Node) bool {
+					switch fn := n.(type) {
+					case *ast.FuncDecl:
+						out.Errors = append(out.Errors, checkDoubleMarshal(fn.Recv, fn.Type.Params, fn.Body, jsonAliases, transportAliases, rel, fset)...)
+					case *ast.FuncLit:
+						out.Errors = append(out.Errors, checkDoubleMarshal(nil, fn.Type.Params, fn.Body, jsonAliases, transportAliases, rel, fset)...)
+					}
+					return true
+				})
+			}
+		}
+
+		if gateSet["go-sqlc"] {
+			isPlatformSQLInfra := isPlatform && (strings.HasPrefix(rel, "migrate/") || strings.HasPrefix(rel, "outbox/"))
+			if !isPlatformSQLInfra {
+				walkSqlc(f, cloneMap(consts), fmtAliases, rel, fset, &out.Errors)
+			}
+		}
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	if err := enc.Encode(out); err != nil {
+		fmt.Fprintf(os.Stderr, "encode error: %v\n", err)
+		os.Exit(1)
+	}
+}
