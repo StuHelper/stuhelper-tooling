@@ -906,7 +906,7 @@ function checkFeQuery(root) {
       }
 
       const topLevelDecls = new Set([
-        ...importedLocals,
+        ...[...importedLocals].filter(name => !asyncNamespaceBindings.has(name)),
         ...collectBlockDeclarations(ast.program.body),
         ...collectHoistedVars(ast.program),
       ]);
