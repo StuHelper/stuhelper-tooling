@@ -31,6 +31,7 @@
     "./contracts": "./src/contracts.mjs",
     "./docs": "./src/docs/check-docs.mjs",
     "./i18n": "./src/i18n/check-i18n.mjs",
+    "./standards": "./src/standards.mjs",
     "./presets/frontend-eslint": "./presets/frontend-eslint.mjs"
   },
   "dependencies": {
