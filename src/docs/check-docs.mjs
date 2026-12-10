@@ -24,6 +24,27 @@ const defaultAliases = [
   ['已认证学生', '有效校园资格'],
   ['网盘', '云盘'],
 ];
+const forbiddenWords = [
+  ['收口', '统一处理 / 集中到'],
+  ['基线', '初始结构 / 对照标准 / 当前版本'],
+  ['底座', '基础模块 / 基础设施'],
+  ['重壳', '重型外层框架'],
+  ['壳层', '外层布局 / 外壳'],
+  ['铁律', '硬性规则'],
+  ['教条', '僵化规定'],
+  ['手搓', '手写'],
+  ['山寨', '自制 / 非标准'],
+  ['预注水', '预填充缓存'],
+  ['统一承载', '统一提供 / 统一负责'],
+  ['统一承接', '统一处理 / 统一负责'],
+  ['态势大盘', '概览页 / 总览面板'],
+  ['风控指挥台', '风控管理页'],
+  ['全景检视台', '用户详情页 / 综合查看页'],
+  ['赋能', '支持 / 提供能力'],
+  ['抓手', '入口 / 手段'],
+  ['闭环', '串联完成 / 完整流程'],
+  ['归口', '统一入口 / 集中管理'],
+];
 const posix = (value) => value.split(path.sep).join('/');
 
 function inside(root, target) {
@@ -237,6 +258,13 @@ export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = D
     if (file !== glossary) for (const [alias, canonical] of aliases) {
       const hit = parsed.prose.find(item => item.text.includes(alias));
       if (hit) reportAt(hit.line, `use standard term "${canonical}" instead of "${alias}"`);
+    }
+    if (!template && file !== glossary) for (const [word, suggestion] of forbiddenWords) {
+      for (const item of parsed.prose) {
+        if (item.text.includes(word)) {
+          reportAt(item.line, `avoid buzzword "${word}"; use plain wording such as "${suggestion}"`);
+        }
+      }
     }
     for (let { href, line } of parsed.links) {
       const archivedMatch = href?.match(/^https:\/\/github\.com\/StuHelper\/([^/]+)\/(?:blob|tree)\/(develop|main)(?:[/?#]|$)/);

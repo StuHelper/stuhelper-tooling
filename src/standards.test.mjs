@@ -240,14 +240,101 @@ func handle(w http.ResponseWriter, r *http.Request, auditEvent any, body any) {
 		_ = b
 		return
 	}
-	transport.RespondConditionalJSON(w, r, transport.ConditionalOptions{ETagRevision: rev, ComputeBody: func() (any, error) { return body, nil }})
+	transport.RespondConditionalJSON(w, r, transport.ConditionalOptions{ETagRevision: rev, ComputeBody: func() (any, error) { return loadBody(body) }})
 }
+func loadBody(v any) (any, error) { return v, nil }
 `);
   writeFile(dir, 'service.go', `package catalog
 import pcache "github.com/StuHelper/stuhelper-platform/cache"
 func initCache() any { return pcache.New[string, []byte](64, 0) }
 `);
   assert.deepEqual(checkStandards(dir, { gates: ['go-etag'], requireL3Cache: true }), []);
+
+  // Per-request EncodeJSONPayload / json.Marshal flowing into RespondConditionalBytes and shell loadBody closures must fail.
+  const badEtag = makeTempDir(t);
+  writeFile(badEtag, 'go.mod', 'module github.com/StuHelper/stuhelper-catalog\n\ngo 1.27.4\n');
+  writeFile(badEtag, 'httpapi/handler.go', `package httpapi
+import (
+	"net/http"
+	"github.com/StuHelper/stuhelper-platform/transport"
+)
+func badBytes(w http.ResponseWriter, r *http.Request, out any) {
+	payload, _ := transport.EncodeJSONPayload("1", out)
+	transport.RespondConditionalBytes(w, r, "scope", payload)
+}
+func badShell(w http.ResponseWriter, r *http.Request, out any) {
+	transport.RespondConditionalRevision(w, r, "scope", "1", false, func() (any, error) { return out, nil })
+}
+func okCached(w http.ResponseWriter, r *http.Request, get func(func() (transport.EncodedPayload, error)) transport.EncodedPayload, out any) {
+	payload := get(func() (transport.EncodedPayload, error) { return transport.EncodeJSONPayload("1", out) })
+	transport.RespondConditionalBytes(w, r, "scope", payload)
+}
+`);
+  const badEtagErrs = checkStandards(badEtag, { gates: ['go-etag'] });
+  assert.equal(badEtagErrs.filter(e => /RespondConditionalBytes requires an L3 ReadThroughCache-backed EncodedPayload/.test(e)).length, 1);
+  assert.equal(badEtagErrs.filter(e => /loadBody\/ComputeBody closure returns pre-loaded data/.test(e)).length, 1);
+});
+
+test('GATE-GO-PGXPOOL enforces otelpgx tracing when pgxpool.New/NewWithConfig is called in prod code', (t) => {
+  const dir = makeTempDir(t);
+  writeFile(dir, 'go.mod', 'module github.com/StuHelper/stuhelper-catalog\n\ngo 1.27.4\n');
+  writeFile(dir, 'cmd/tool/main.go', 'package main\nimport ("context"; "github.com/jackc/pgx/v5/pgxpool")\nfunc open(ctx context.Context, dsn string) { _, _ = pgxpool.New(ctx, dsn) }\n');
+  const errs = checkStandards(dir, { gates: ['go-pgxpool'] });
+  assert(errs.some(e => /pgxpool opened without otelpgx tracing instrumentation/.test(e)));
+
+  writeFile(dir, 'cmd/tool/main.go', 'package main\nimport ("context"; "github.com/exaring/otelpgx"; "github.com/jackc/pgx/v5/pgxpool")\nfunc open(ctx context.Context, cfg *pgxpool.Config) { cfg.ConnConfig.Tracer = otelpgx.NewTracer(); _, _ = pgxpool.NewWithConfig(ctx, cfg) }\n');
+  assert.deepEqual(checkStandards(dir, { gates: ['go-pgxpool'] }), []);
+});
+
+test('GATE-GO-OUTBOX forbids legacy polling ports, private pg_notify *_outbox channels, and enforces --require-outbox-relay', (t) => {
+  const dir = makeTempDir(t);
+  writeFile(dir, 'go.mod', 'module github.com/StuHelper/stuhelper-backend\n\ngo 1.27.4\n');
+  writeFile(dir, 'outbox.go', 'package backend\nimport _ "github.com/StuHelper/stuhelper-platform/outbox"\ntype OutboxReader interface{ PendingOutbox() }\nconst sqlNotify = "SELECT pg_notify(\'catalog_outbox\', \'1\')"\n');
+  writeFile(dir, 'postgres/queries/outbox.sql', '-- name: ListPendingOutbox :many\nSELECT 1;\nSELECT pg_notify(\'reviews_outbox\', \'1\');\n');
+  const errs = checkStandards(dir, { gates: ['go-outbox'], requireOutboxRelay: true });
+  assert(errs.some(e => /legacy PendingOutbox\/ConfirmOutbox polling port is forbidden/.test(e)));
+  assert(errs.some(e => /duplicate private pg_notify \*_outbox channel is forbidden/.test(e)));
+  assert(errs.some(e => /does not call stuhelper-platform\/outbox Queue\.RelayBatch/.test(e)));
+
+  const clean = makeTempDir(t);
+  writeFile(clean, 'go.mod', 'module github.com/StuHelper/stuhelper-backend\n\ngo 1.27.4\n');
+  writeFile(clean, 'relay.go', 'package backend\nimport ("context"; "github.com/StuHelper/stuhelper-platform/outbox")\nfunc pump(ctx context.Context, q *outbox.Queue) { _, _ = q.RelayBatch(ctx, nil, 10, nil) }\n');
+  assert.deepEqual(checkStandards(clean, { gates: ['go-outbox'], requireOutboxRelay: true }), []);
+});
+
+test('GATE-FE-QUERY blocks manual onMounted data fetches and requires URL query bindings on non-PII admin views', (t) => {
+  const dir = makeTempDir(t);
+  writeFile(dir, 'package.json', JSON.stringify({ name: '@stuhelper/admin' }));
+  writeFile(dir, 'src/features/billing/ConfigView.vue', '<script setup lang="ts">\nimport { onMounted } from "vue";\nimport { fetchRules } from "./api";\nasync function load() { await fetchRules(); }\nonMounted(() => { void load(); });\n</script>\n');
+  writeFile(dir, 'src/features/academic/ImportView.vue', '<script setup lang="ts">\nimport { useScopedQuery } from "../../shared/composables/async";\nuseScopedQuery();\n</script>\n<template><div /></template>\n');
+  const errs = checkStandards(dir, { gates: ['fe-query'] });
+  assert(errs.some(e => /ConfigView\.vue: manual onMounted data fetching without TanStack Vue Query is forbidden/.test(e)));
+  assert(errs.some(e => /ImportView\.vue: required non-PII view must bind filter\/tab state via URL \?query/.test(e)));
+
+  // Unused URL query binding must fail; reading it in template or script passes.
+  writeFile(dir, 'src/features/academic/ImportView.vue', '<script setup lang="ts">\nimport { useOptionalRouteQuery } from "../../shared/route-query";\nconst stateFilter = useOptionalRouteQuery("state");\n</script>\n<template><div /></template>\n');
+  const unusedErrs = checkStandards(dir, { gates: ['fe-query'] });
+  assert(unusedErrs.some(e => /ImportView\.vue: URL \?query binding \(stateFilter\) is declared but never read/.test(e)));
+
+  writeFile(dir, 'src/features/academic/ImportView.vue', '<script setup lang="ts">\nimport { useOptionalRouteQuery } from "../../shared/route-query";\nconst stateFilter = useOptionalRouteQuery("state");\n</script>\n<template><div>{{ stateFilter }}</div></template>\n');
+  fs.rmSync(path.join(dir, 'src/features/billing/ConfigView.vue'));
+  assert.deepEqual(checkStandards(dir, { gates: ['fe-query'] }), []);
+});
+
+test('GATE-SDK-INTERNAL and miniprogram GATE-SDK-DOMAINS forbid hardcoded /api/v1/ paths', (t) => {
+  const sdk = makeTempDir(t);
+  writeFile(sdk, 'src/academic.ts', 'export function bad(http: any) { return http.request("/api/v1/catalog/courses"); }\n');
+  writeFile(sdk, 'src/domains/catalog.ts', 'export const ok = "/api/v1/catalog/courses";\n');
+  const sdkErrs = checkStandards(sdk, { gates: ['sdk-internal'] });
+  assert.equal(sdkErrs.length, 1);
+  assert.match(sdkErrs[0], /GATE-SDK-INTERNAL src\/academic\.ts/);
+
+  const mp = makeTempDir(t);
+  writeFile(mp, 'package.json', JSON.stringify({ name: '@stuhelper/miniprogram' }));
+  writeFile(mp, 'src/services/guard.ts', 'import { createGuardDomain } from "@stuhelper/sdk/domains/guard";\nimport { createCatalogObjectBatcher } from "@stuhelper/sdk/batch";\ncreateGuardDomain({ transport: null as never });\ncreateCatalogObjectBatcher(async () => []);\nexport function bad(http: any) { return http.request("/api/v1/guard/pass"); }\n');
+  const mpErrs = checkStandards(mp, { gates: ['sdk-domains'] });
+  assert.equal(mpErrs.length, 1);
+  assert.match(mpErrs[0], /GATE-SDK-DOMAINS src\/services\/guard\.ts: hardcoded \/api\/v1\/ path/);
 });
 
 test('GATE-FE-QUERY uses Vue compiler & Babel scope for async.ts exports, computed history writes, LegalView hash-only exemption, and commented scripts', (t) => {

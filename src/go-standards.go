@@ -33,12 +33,21 @@ var (
 		".git": true, "node_modules": true, "dist": true, ".tools": true,
 		"test-results": true, "playwright-report": true, "vendor": true,
 	}
+	forbiddenOutboxIdents = map[string]bool{
+		"OutboxReader":              true,
+		"PendingOutbox":             true,
+		"ConfirmOutbox":             true,
+		"ConfirmOutboxByEnvelopeID": true,
+		"ListPendingOutbox":         true,
+	}
+	legacyOutboxNotifyRe = regexp.MustCompile(`(?i)(?:\bpg_notify\s*\(\s*'[^']*_outbox'|\bNOTIFY\s+"?[a-zA-Z0-9_]*_outbox\b)`)
 )
 
 type output struct {
 	Errors                []string `json:"errors"`
 	ImportsPlatformOutbox bool     `json:"imports_platform_outbox"`
 	UsesPlatformCache     bool     `json:"uses_platform_cache"`
+	UsesOutboxRelayBatch  bool     `json:"uses_outbox_relay_batch"`
 }
 
 func matchesRawSQL(s string) bool {
@@ -474,9 +483,85 @@ func (s *bindingScope) collectExprKeys(node ast.Node) map[string]bool {
 	return out
 }
 
+func hasCallExpr(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, ok := n.(*ast.CallExpr); ok {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func isTransportCall(call *ast.CallExpr, transportAliases map[string]bool, name string) bool {
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == name {
+		if id, ok := sel.X.(*ast.Ident); ok && (len(transportAliases) == 0 || transportAliases[id.Name]) {
+			return true
+		}
+	} else if id, ok := call.Fun.(*ast.Ident); ok && id.Name == name {
+		return true
+	}
+	return false
+}
+
+func exprHasDirectEncodeCall(expr ast.Expr, jsonAliases, transportAliases map[string]bool) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if isSelectorCall(call, jsonAliases, "Marshal") || isTransportCall(call, transportAliases, "EncodeJSONPayload") {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func unwrapParen(expr ast.Expr) ast.Expr {
+	for {
+		if p, ok := expr.(*ast.ParenExpr); ok {
+			expr = p.X
+			continue
+		}
+		return expr
+	}
+}
+
+func isTestHelperPath(rel string) bool {
+	parts := strings.Split(rel, "/")
+	for _, p := range parts {
+		if p == "testutil" || p == "testsupport" || p == "testkit" {
+			return true
+		}
+	}
+	return false
+}
+
 // checkDoubleMarshal performs flow-sensitive, lexically scoped taint analysis within a function body.
 //   - Tracks json.Marshal results across short declarations (`:=`), `var` declarations, reassignments,
 //     and struct field assignments (`opts.ETagRevision = rev`).
+//   - Tracks per-request json.Marshal and transport.EncodeJSONPayload values flowing into RespondConditionalBytes.
+//   - Rejects shell loadBody/ComputeBody closures that return pre-loaded values without executing any call.
 //   - Clears taint when a variable is overwritten with an untainted value (`rev = "7"`).
 func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAliases, transportAliases map[string]bool, rel string, fset *token.FileSet) []string {
 	if body == nil {
@@ -496,6 +581,9 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 
 	marshaledArgKeys := map[string]bool{}
 	taintedVars := map[string]bool{}
+	encodeTaintedVars := map[string]bool{}
+	shellFuncVars := map[string]bool{}
+	shellOptsVars := map[string]bool{}
 	var errs []string
 
 	exprIsTainted := func(e ast.Expr) bool {
@@ -505,6 +593,52 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 		for id := range scope.collectIds(e) {
 			if taintedVars[id] {
 				return true
+			}
+		}
+		return false
+	}
+
+	exprIsEncodeTainted := func(e ast.Expr) bool {
+		if e == nil {
+			return false
+		}
+		for id := range scope.collectIds(e) {
+			if encodeTaintedVars[id] {
+				return true
+			}
+		}
+		return false
+	}
+
+	isShellClosure := func(e ast.Expr) bool {
+		e = unwrapParen(e)
+		switch v := e.(type) {
+		case *ast.FuncLit:
+			return !hasCallExpr(v.Body)
+		case *ast.Ident:
+			return shellFuncVars[scope.lookup(v.Name)]
+		}
+		return false
+	}
+
+	compositeHasShellComputeBody := func(e ast.Expr) bool {
+		e = unwrapParen(e)
+		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			e = unwrapParen(u.X)
+		}
+		cl, ok := e.(*ast.CompositeLit)
+		if !ok {
+			return false
+		}
+		for _, elt := range cl.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			if keyID, ok := kv.Key.(*ast.Ident); ok && keyID.Name == "ComputeBody" {
+				if isShellClosure(kv.Value) {
+					return true
+				}
 			}
 		}
 		return false
@@ -530,15 +664,7 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 					marshaledArgKeys[k] = true
 				}
 			}
-			isCond := false
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "RespondConditionalJSON" {
-				if id, ok := sel.X.(*ast.Ident); ok && (len(transportAliases) == 0 || transportAliases[id.Name]) {
-					isCond = true
-				}
-			} else if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "RespondConditionalJSON" {
-				isCond = true
-			}
-			if isCond {
+			if isTransportCall(call, transportAliases, "RespondConditionalJSON") {
 				usedKeys := scope.collectExprKeys(call)
 				usedIDs := scope.collectIds(call)
 				overlap := false
@@ -560,6 +686,40 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 					pos := fset.Position(call.Pos())
 					errs = append(errs, fmt.Sprintf("GATE-GO-ETAG %s:%d: forbidden json.Marshal before RespondConditionalJSON (double serialization); use RespondConditionalRevision or RespondConditionalBytes", rel, pos.Line))
 				}
+				shellCompute := false
+				for _, arg := range call.Args {
+					if compositeHasShellComputeBody(arg) {
+						shellCompute = true
+						break
+					}
+					if rootID := scope.rootIdentID(arg); rootID != "" && shellOptsVars[rootID] {
+						shellCompute = true
+						break
+					}
+				}
+				if shellCompute {
+					pos := fset.Position(call.Pos())
+					errs = append(errs, fmt.Sprintf("GATE-GO-ETAG %s:%d: loadBody/ComputeBody closure returns pre-loaded data without deferred query execution, defeating 304 database short-circuit", rel, pos.Line))
+				}
+			}
+			if isTransportCall(call, transportAliases, "RespondConditionalRevision") {
+				if len(call.Args) >= 6 && isShellClosure(call.Args[5]) {
+					pos := fset.Position(call.Pos())
+					errs = append(errs, fmt.Sprintf("GATE-GO-ETAG %s:%d: loadBody/ComputeBody closure returns pre-loaded data without deferred query execution, defeating 304 database short-circuit", rel, pos.Line))
+				}
+			}
+			if isTransportCall(call, transportAliases, "RespondConditionalBytes") {
+				badBytes := false
+				for _, arg := range call.Args {
+					if exprIsEncodeTainted(arg) || exprHasDirectEncodeCall(arg, jsonAliases, transportAliases) {
+						badBytes = true
+						break
+					}
+				}
+				if badBytes {
+					pos := fset.Position(call.Pos())
+					errs = append(errs, fmt.Sprintf("GATE-GO-ETAG %s:%d: RespondConditionalBytes requires an L3 ReadThroughCache-backed EncodedPayload; per-request json.Marshal before 304 check is forbidden", rel, pos.Line))
+				}
 			}
 			return true
 		})
@@ -576,7 +736,7 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 		}
 	}
 
-	applyWrite := func(lhs ast.Expr, isDefine bool, rhsTainted bool) {
+	applyWrite := func(lhs ast.Expr, isDefine bool, rhsTainted bool, rhsEncodeTainted bool, rhsShellFunc bool, rhsShellOpts bool) {
 		if id, ok := lhs.(*ast.Ident); ok {
 			if id.Name == "_" {
 				return
@@ -594,15 +754,43 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 			if rhsTainted {
 				taintedVars[targetID] = true
 			} else {
-				// Overwriting the whole variable unconditionally clears previous taint.
 				delete(taintedVars, targetID)
 			}
+			if rhsEncodeTainted {
+				encodeTaintedVars[targetID] = true
+			} else {
+				delete(encodeTaintedVars, targetID)
+			}
+			if rhsShellFunc {
+				shellFuncVars[targetID] = true
+			} else {
+				delete(shellFuncVars, targetID)
+			}
+			if rhsShellOpts {
+				shellOptsVars[targetID] = true
+			} else {
+				delete(shellOptsVars, targetID)
+			}
 			return
+		}
+		if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "ComputeBody" {
+			if rootID := scope.rootIdentID(sel.X); rootID != "" {
+				if rhsShellFunc {
+					shellOptsVars[rootID] = true
+				} else {
+					delete(shellOptsVars, rootID)
+				}
+			}
 		}
 		// Field or index assignment (e.g. opts.ETagRevision = rev): propagate taint to the base container.
 		if rhsTainted {
 			if rootID := scope.rootIdentID(lhs); rootID != "" {
 				taintedVars[rootID] = true
+			}
+		}
+		if rhsEncodeTainted {
+			if rootID := scope.rootIdentID(lhs); rootID != "" {
+				encodeTaintedVars[rootID] = true
 			}
 		}
 	}
@@ -638,6 +826,32 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 		return out
 	}
 
+	evalRhsFlags := func(rhs ast.Expr) (marshalTaint, encodeTaint, shellFn, shellOpts bool) {
+		isMarshal := false
+		isEncode := false
+		if call, ok := rhs.(*ast.CallExpr); ok {
+			if isSelectorCall(call, jsonAliases, "Marshal") {
+				isMarshal = true
+				isEncode = true
+			} else if isTransportCall(call, transportAliases, "EncodeJSONPayload") {
+				isEncode = true
+			}
+		}
+		if !isEncode && exprHasDirectEncodeCall(rhs, jsonAliases, transportAliases) {
+			isEncode = true
+		}
+		marshalTaint = isMarshal || exprIsTainted(rhs)
+		encodeTaint = isEncode || exprIsEncodeTainted(rhs)
+		shellFn = isShellClosure(rhs)
+		shellOpts = compositeHasShellComputeBody(rhs)
+		if !shellOpts {
+			if rootID := scope.rootIdentID(rhs); rootID != "" && shellOptsVars[rootID] {
+				shellOpts = true
+			}
+		}
+		return
+	}
+
 	walkStmt = func(stmt ast.Stmt) {
 		if stmt == nil {
 			return
@@ -659,37 +873,50 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 					walkExpr(v)
 				}
 				if len(vs.Values) == 1 && len(vs.Names) >= 1 {
-					v := vs.Values[0]
-					isMarshal := false
-					if call, ok := v.(*ast.CallExpr); ok && isSelectorCall(call, jsonAliases, "Marshal") {
-						isMarshal = true
-					}
-					vTainted := isMarshal || exprIsTainted(v)
+					mt, et, sf, so := evalRhsFlags(vs.Values[0])
 					for idx, name := range vs.Names {
 						id := scope.declare(name.Name, name.Pos())
 						if id == "" {
 							continue
 						}
-						if idx == 0 && vTainted {
-							taintedVars[id] = true
+						if idx == 0 {
+							if mt {
+								taintedVars[id] = true
+							}
+							if et {
+								encodeTaintedVars[id] = true
+							}
+							if sf {
+								shellFuncVars[id] = true
+							}
+							if so {
+								shellOptsVars[id] = true
+							}
 						}
 					}
 				} else {
-					rhsTainted := make([]bool, len(vs.Values))
+					type flags struct{ mt, et, sf, so bool }
+					rhsFlags := make([]flags, len(vs.Values))
 					for idx, v := range vs.Values {
-						isMarshal := false
-						if call, ok := v.(*ast.CallExpr); ok && isSelectorCall(call, jsonAliases, "Marshal") {
-							isMarshal = true
-						}
-						rhsTainted[idx] = isMarshal || exprIsTainted(v)
+						mt, et, sf, so := evalRhsFlags(v)
+						rhsFlags[idx] = flags{mt, et, sf, so}
 					}
 					for idx, name := range vs.Names {
 						id := scope.declare(name.Name, name.Pos())
-						if id == "" || idx >= len(rhsTainted) {
+						if id == "" || idx >= len(rhsFlags) {
 							continue
 						}
-						if rhsTainted[idx] {
+						if rhsFlags[idx].mt {
 							taintedVars[id] = true
+						}
+						if rhsFlags[idx].et {
+							encodeTaintedVars[id] = true
+						}
+						if rhsFlags[idx].sf {
+							shellFuncVars[id] = true
+						}
+						if rhsFlags[idx].so {
+							shellOptsVars[id] = true
 						}
 					}
 				}
@@ -702,33 +929,29 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 			isDef := s.Tok == token.DEFINE
 			if len(s.Rhs) == 1 && len(s.Lhs) >= 1 {
 				rhs := s.Rhs[0]
-				isMarshal := false
-				if call, ok := rhs.(*ast.CallExpr); ok && isSelectorCall(call, jsonAliases, "Marshal") {
-					isMarshal = true
-				}
-				t0 := isMarshal || exprIsTainted(rhs)
+				mt, et, sf, so := evalRhsFlags(rhs)
 				tRest := exprIsTainted(rhs)
+				eRest := exprIsEncodeTainted(rhs)
 				for idx, lhs := range s.Lhs {
 					if idx == 0 {
-						applyWrite(lhs, isDef, t0)
+						applyWrite(lhs, isDef, mt, et, sf, so)
 					} else {
-						applyWrite(lhs, isDef, tRest)
+						applyWrite(lhs, isDef, tRest, eRest, false, false)
 					}
 				}
 			} else {
-				rhsTainted := make([]bool, len(s.Rhs))
+				type flags struct{ mt, et, sf, so bool }
+				rhsFlags := make([]flags, len(s.Rhs))
 				for idx, rhs := range s.Rhs {
-					isMarshal := false
-					if call, ok := rhs.(*ast.CallExpr); ok && isSelectorCall(call, jsonAliases, "Marshal") {
-						isMarshal = true
-					}
-					rhsTainted[idx] = isMarshal || exprIsTainted(rhs)
+					mt, et, sf, so := evalRhsFlags(rhs)
+					rhsFlags[idx] = flags{mt, et, sf, so}
 				}
 				for idx, lhs := range s.Lhs {
-					if idx >= len(rhsTainted) {
+					if idx >= len(rhsFlags) {
 						continue
 					}
-					applyWrite(lhs, isDef, rhsTainted[idx])
+					f := rhsFlags[idx]
+					applyWrite(lhs, isDef, f.mt, f.et, f.sf, f.so)
 				}
 			}
 		case *ast.ExprStmt:
@@ -743,13 +966,22 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 			walkStmt(s.Init)
 			walkExpr(s.Cond)
 			beforeTaint := cloneBoolMap(taintedVars)
+			beforeEncode := cloneBoolMap(encodeTaintedVars)
+			beforeShellFn := cloneBoolMap(shellFuncVars)
+			beforeShellOpts := cloneBoolMap(shellOptsVars)
 			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
 			walkBlock(s.Body)
 			thenTaint := cloneBoolMap(taintedVars)
+			thenEncode := cloneBoolMap(encodeTaintedVars)
+			thenShellFn := cloneBoolMap(shellFuncVars)
+			thenShellOpts := cloneBoolMap(shellOptsVars)
 			thenMarshaled := cloneBoolMap(marshaledArgKeys)
 			thenEnds := stmtTerminates(s.Body)
 			if s.Else != nil {
 				taintedVars = cloneBoolMap(beforeTaint)
+				encodeTaintedVars = cloneBoolMap(beforeEncode)
+				shellFuncVars = cloneBoolMap(beforeShellFn)
+				shellOptsVars = cloneBoolMap(beforeShellOpts)
 				marshaledArgKeys = cloneBoolMap(beforeMarshaled)
 				walkStmt(s.Else)
 				elseEnds := stmtTerminates(s.Else)
@@ -758,17 +990,28 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 					// Keep only else state.
 				case !thenEnds && elseEnds:
 					taintedVars = thenTaint
+					encodeTaintedVars = thenEncode
+					shellFuncVars = thenShellFn
+					shellOptsVars = thenShellOpts
 					marshaledArgKeys = thenMarshaled
 				default:
 					taintedVars = mergeTaint(thenTaint, taintedVars)
+					encodeTaintedVars = mergeTaint(thenEncode, encodeTaintedVars)
+					shellFuncVars = mergeTaint(thenShellFn, shellFuncVars)
+					shellOptsVars = mergeTaint(thenShellOpts, shellOptsVars)
 					marshaledArgKeys = mergeTaint(thenMarshaled, marshaledArgKeys)
 				}
 			} else if thenEnds {
-				// Early-return then branch cannot reach statements after if.
 				taintedVars = beforeTaint
+				encodeTaintedVars = beforeEncode
+				shellFuncVars = beforeShellFn
+				shellOptsVars = beforeShellOpts
 				marshaledArgKeys = beforeMarshaled
 			} else {
 				taintedVars = mergeTaint(beforeTaint, thenTaint)
+				encodeTaintedVars = mergeTaint(beforeEncode, thenEncode)
+				shellFuncVars = mergeTaint(beforeShellFn, thenShellFn)
+				shellOptsVars = mergeTaint(beforeShellOpts, thenShellOpts)
 				marshaledArgKeys = mergeTaint(beforeMarshaled, thenMarshaled)
 			}
 		case *ast.ForStmt:
@@ -777,10 +1020,16 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 			walkStmt(s.Init)
 			walkExpr(s.Cond)
 			beforeTaint := cloneBoolMap(taintedVars)
+			beforeEncode := cloneBoolMap(encodeTaintedVars)
+			beforeShellFn := cloneBoolMap(shellFuncVars)
+			beforeShellOpts := cloneBoolMap(shellOptsVars)
 			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
 			walkBlock(s.Body)
 			walkStmt(s.Post)
 			taintedVars = mergeTaint(beforeTaint, taintedVars)
+			encodeTaintedVars = mergeTaint(beforeEncode, encodeTaintedVars)
+			shellFuncVars = mergeTaint(beforeShellFn, shellFuncVars)
+			shellOptsVars = mergeTaint(beforeShellOpts, shellOptsVars)
 			marshaledArgKeys = mergeTaint(beforeMarshaled, marshaledArgKeys)
 		case *ast.RangeStmt:
 			scope.push()
@@ -795,9 +1044,15 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 				}
 			}
 			beforeTaint := cloneBoolMap(taintedVars)
+			beforeEncode := cloneBoolMap(encodeTaintedVars)
+			beforeShellFn := cloneBoolMap(shellFuncVars)
+			beforeShellOpts := cloneBoolMap(shellOptsVars)
 			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
 			walkBlock(s.Body)
 			taintedVars = mergeTaint(beforeTaint, taintedVars)
+			encodeTaintedVars = mergeTaint(beforeEncode, encodeTaintedVars)
+			shellFuncVars = mergeTaint(beforeShellFn, shellFuncVars)
+			shellOptsVars = mergeTaint(beforeShellOpts, shellOptsVars)
 			marshaledArgKeys = mergeTaint(beforeMarshaled, marshaledArgKeys)
 		case *ast.SwitchStmt:
 			scope.push()
@@ -805,8 +1060,14 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 			walkStmt(s.Init)
 			walkExpr(s.Tag)
 			beforeTaint := cloneBoolMap(taintedVars)
+			beforeEncode := cloneBoolMap(encodeTaintedVars)
+			beforeShellFn := cloneBoolMap(shellFuncVars)
+			beforeShellOpts := cloneBoolMap(shellOptsVars)
 			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
 			mergedTaint := map[string]bool{}
+			mergedEncode := map[string]bool{}
+			mergedShellFn := map[string]bool{}
+			mergedShellOpts := map[string]bool{}
 			mergedMarshaled := map[string]bool{}
 			hasDefault := false
 			if s.Body != nil {
@@ -819,19 +1080,31 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 						hasDefault = true
 					}
 					taintedVars = cloneBoolMap(beforeTaint)
+					encodeTaintedVars = cloneBoolMap(beforeEncode)
+					shellFuncVars = cloneBoolMap(beforeShellFn)
+					shellOptsVars = cloneBoolMap(beforeShellOpts)
 					marshaledArgKeys = cloneBoolMap(beforeMarshaled)
 					walkStmt(cc)
 					if !caseTerminates(cc.Body) {
 						mergedTaint = mergeTaint(mergedTaint, taintedVars)
+						mergedEncode = mergeTaint(mergedEncode, encodeTaintedVars)
+						mergedShellFn = mergeTaint(mergedShellFn, shellFuncVars)
+						mergedShellOpts = mergeTaint(mergedShellOpts, shellOptsVars)
 						mergedMarshaled = mergeTaint(mergedMarshaled, marshaledArgKeys)
 					}
 				}
 			}
 			if !hasDefault {
 				mergedTaint = mergeTaint(mergedTaint, beforeTaint)
+				mergedEncode = mergeTaint(mergedEncode, beforeEncode)
+				mergedShellFn = mergeTaint(mergedShellFn, beforeShellFn)
+				mergedShellOpts = mergeTaint(mergedShellOpts, beforeShellOpts)
 				mergedMarshaled = mergeTaint(mergedMarshaled, beforeMarshaled)
 			}
 			taintedVars = mergedTaint
+			encodeTaintedVars = mergedEncode
+			shellFuncVars = mergedShellFn
+			shellOptsVars = mergedShellOpts
 			marshaledArgKeys = mergedMarshaled
 		case *ast.TypeSwitchStmt:
 			scope.push()
@@ -839,8 +1112,14 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 			walkStmt(s.Init)
 			walkStmt(s.Assign)
 			beforeTaint := cloneBoolMap(taintedVars)
+			beforeEncode := cloneBoolMap(encodeTaintedVars)
+			beforeShellFn := cloneBoolMap(shellFuncVars)
+			beforeShellOpts := cloneBoolMap(shellOptsVars)
 			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
 			mergedTaint := map[string]bool{}
+			mergedEncode := map[string]bool{}
+			mergedShellFn := map[string]bool{}
+			mergedShellOpts := map[string]bool{}
 			mergedMarshaled := map[string]bool{}
 			hasDefault := false
 			if s.Body != nil {
@@ -853,19 +1132,31 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 						hasDefault = true
 					}
 					taintedVars = cloneBoolMap(beforeTaint)
+					encodeTaintedVars = cloneBoolMap(beforeEncode)
+					shellFuncVars = cloneBoolMap(beforeShellFn)
+					shellOptsVars = cloneBoolMap(beforeShellOpts)
 					marshaledArgKeys = cloneBoolMap(beforeMarshaled)
 					walkStmt(cc)
 					if !caseTerminates(cc.Body) {
 						mergedTaint = mergeTaint(mergedTaint, taintedVars)
+						mergedEncode = mergeTaint(mergedEncode, encodeTaintedVars)
+						mergedShellFn = mergeTaint(mergedShellFn, shellFuncVars)
+						mergedShellOpts = mergeTaint(mergedShellOpts, shellOptsVars)
 						mergedMarshaled = mergeTaint(mergedMarshaled, marshaledArgKeys)
 					}
 				}
 			}
 			if !hasDefault {
 				mergedTaint = mergeTaint(mergedTaint, beforeTaint)
+				mergedEncode = mergeTaint(mergedEncode, beforeEncode)
+				mergedShellFn = mergeTaint(mergedShellFn, beforeShellFn)
+				mergedShellOpts = mergeTaint(mergedShellOpts, beforeShellOpts)
 				mergedMarshaled = mergeTaint(mergedMarshaled, beforeMarshaled)
 			}
 			taintedVars = mergedTaint
+			encodeTaintedVars = mergedEncode
+			shellFuncVars = mergedShellFn
+			shellOptsVars = mergedShellOpts
 			marshaledArgKeys = mergedMarshaled
 		case *ast.CaseClause:
 			for _, e := range s.List {
@@ -878,8 +1169,14 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 			}
 		case *ast.SelectStmt:
 			beforeTaint := cloneBoolMap(taintedVars)
+			beforeEncode := cloneBoolMap(encodeTaintedVars)
+			beforeShellFn := cloneBoolMap(shellFuncVars)
+			beforeShellOpts := cloneBoolMap(shellOptsVars)
 			beforeMarshaled := cloneBoolMap(marshaledArgKeys)
 			mergedTaint := map[string]bool{}
+			mergedEncode := map[string]bool{}
+			mergedShellFn := map[string]bool{}
+			mergedShellOpts := map[string]bool{}
 			mergedMarshaled := map[string]bool{}
 			branchCount := 0
 			if s.Body != nil {
@@ -890,19 +1187,31 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 					}
 					branchCount++
 					taintedVars = cloneBoolMap(beforeTaint)
+					encodeTaintedVars = cloneBoolMap(beforeEncode)
+					shellFuncVars = cloneBoolMap(beforeShellFn)
+					shellOptsVars = cloneBoolMap(beforeShellOpts)
 					marshaledArgKeys = cloneBoolMap(beforeMarshaled)
 					walkStmt(cc)
 					if !caseTerminates(cc.Body) {
 						mergedTaint = mergeTaint(mergedTaint, taintedVars)
+						mergedEncode = mergeTaint(mergedEncode, encodeTaintedVars)
+						mergedShellFn = mergeTaint(mergedShellFn, shellFuncVars)
+						mergedShellOpts = mergeTaint(mergedShellOpts, shellOptsVars)
 						mergedMarshaled = mergeTaint(mergedMarshaled, marshaledArgKeys)
 					}
 				}
 			}
 			if branchCount > 0 {
 				taintedVars = mergedTaint
+				encodeTaintedVars = mergedEncode
+				shellFuncVars = mergedShellFn
+				shellOptsVars = mergedShellOpts
 				marshaledArgKeys = mergedMarshaled
 			} else {
 				taintedVars = beforeTaint
+				encodeTaintedVars = beforeEncode
+				shellFuncVars = beforeShellFn
+				shellOptsVars = beforeShellOpts
 				marshaledArgKeys = beforeMarshaled
 			}
 		case *ast.CommClause:
@@ -1188,6 +1497,9 @@ func main() {
 		os.Exit(2)
 	}
 
+	callsPgxpoolNew := false
+	usesOtelPgx := false
+
 	for _, pf := range parsedFiles {
 		f := pf.file
 		rel := pf.rel
@@ -1197,6 +1509,9 @@ func main() {
 		jsonAliases := map[string]bool{}
 		transportAliases := map[string]bool{}
 		cacheAliases := map[string]bool{}
+		pgxpoolAliases := map[string]bool{}
+		otelpgxAliases := map[string]bool{}
+		telemetryAliases := map[string]bool{}
 
 		for _, imp := range f.Imports {
 			impPath, err := strconv.Unquote(imp.Path.Value)
@@ -1214,6 +1529,18 @@ func main() {
 						pos := fset.Position(imp.Pos())
 						out.Errors = append(out.Errors, fmt.Sprintf("GATE-GO-PGXPOOL %s:%d: forbidden import %q; use github.com/jackc/pgx/v5/pgxpool directly", rel, pos.Line, impPath))
 					}
+				}
+			case "github.com/jackc/pgx/v5/pgxpool":
+				if local != "_" && local != "." {
+					pgxpoolAliases[local] = true
+				}
+			case "github.com/exaring/otelpgx":
+				if local != "_" && local != "." {
+					otelpgxAliases[local] = true
+				}
+			case "github.com/StuHelper/stuhelper-platform/telemetry":
+				if local != "_" && local != "." {
+					telemetryAliases[local] = true
 				}
 			case "fmt":
 				if local != "_" && local != "." {
@@ -1236,22 +1563,58 @@ func main() {
 			}
 		}
 
+		if gateSet["go-pgxpool"] && !isTestHelperPath(rel) {
+			if len(pgxpoolAliases) > 0 {
+				ast.Inspect(f, func(n ast.Node) bool {
+					if call, ok := n.(*ast.CallExpr); ok {
+						if isSelectorCall(call, pgxpoolAliases, "New") || isSelectorCall(call, pgxpoolAliases, "NewWithConfig") {
+							callsPgxpoolNew = true
+							return false
+						}
+					}
+					return true
+				})
+			}
+			if hasUnshadowedPackageCall(f, otelpgxAliases) || hasUnshadowedPackageCall(f, telemetryAliases) {
+				usesOtelPgx = true
+			}
+		}
+
 		if gateSet["go-outbox"] {
 			ast.Inspect(f, func(n ast.Node) bool {
-				if id, ok := n.(*ast.Ident); ok && id.Name == "DiagnosticHook" {
-					pos := fset.Position(id.Pos())
-					out.Errors = append(out.Errors, fmt.Sprintf("GATE-GO-OUTBOX %s:%d: forbidden private DiagnosticHook; use OpenTelemetry Go SDK", rel, pos.Line))
-					return false
+				switch node := n.(type) {
+				case *ast.Ident:
+					if node.Name == "DiagnosticHook" {
+						pos := fset.Position(node.Pos())
+						out.Errors = append(out.Errors, fmt.Sprintf("GATE-GO-OUTBOX %s:%d: forbidden private DiagnosticHook; use OpenTelemetry Go SDK", rel, pos.Line))
+					} else if forbiddenOutboxIdents[node.Name] {
+						pos := fset.Position(node.Pos())
+						out.Errors = append(out.Errors, fmt.Sprintf("GATE-GO-OUTBOX %s:%d: legacy PendingOutbox/ConfirmOutbox polling port is forbidden; drive delivery exclusively via stuhelper-platform/outbox Queue.RelayBatch", rel, pos.Line))
+					}
+				case *ast.BasicLit:
+					if !isPlatform && node.Kind == token.STRING {
+						if s, ok := evalStringExpr(node, consts); ok && legacyOutboxNotifyRe.MatchString(s) {
+							pos := fset.Position(node.Pos())
+							out.Errors = append(out.Errors, fmt.Sprintf("GATE-GO-OUTBOX %s:%d: duplicate private pg_notify *_outbox channel is forbidden; let stuhelper-platform/outbox Queue.Enqueue notify", rel, pos.Line))
+						}
+					}
+				case *ast.CallExpr:
+					if !(isPlatform && strings.HasPrefix(rel, "outbox/")) {
+						if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "RelayBatch" {
+							out.UsesOutboxRelayBatch = true
+						}
+					}
 				}
 				return true
 			})
 		}
 
 		if gateSet["go-etag"] {
-			if hasUnshadowedPackageCall(f, cacheAliases) {
+			if hasUnshadowedPackageCall(f, cacheAliases) || (isPlatform && strings.HasPrefix(rel, "cache/")) {
 				out.UsesPlatformCache = true
 			}
-			inHTTP := strings.Contains(rel, "httpapi/") || strings.Contains(rel, "app/")
+			isPlatformTransport := isPlatform && strings.HasPrefix(rel, "transport/")
+			inHTTP := !isPlatformTransport && (strings.Contains(rel, "httpapi/") || strings.Contains(rel, "app/") || len(transportAliases) > 0)
 			if inHTTP {
 				ast.Inspect(f, func(n ast.Node) bool {
 					switch fn := n.(type) {
@@ -1271,6 +1634,10 @@ func main() {
 				walkSqlc(f, cloneMap(consts), fmtAliases, rel, fset, &out.Errors)
 			}
 		}
+	}
+
+	if gateSet["go-pgxpool"] && callsPgxpoolNew && !usesOtelPgx {
+		out.Errors = append(out.Errors, "GATE-GO-PGXPOOL: pgxpool opened without otelpgx tracing instrumentation")
 	}
 
 	enc := json.NewEncoder(os.Stdout)

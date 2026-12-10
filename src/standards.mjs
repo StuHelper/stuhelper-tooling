@@ -13,6 +13,7 @@ export const ALL_GATES = [
   'go-etag',
   'fe-query',
   'sdk-domains',
+  'sdk-internal',
 ];
 
 const GO_GATES = new Set(['go-pgxpool', 'go-sqlc', 'go-outbox', 'go-etag']);
@@ -287,7 +288,7 @@ function findPostgresDirs(root) {
 
 function runGoAnalyzer(root, goGates) {
   if (goGates.length === 0) {
-    return { errors: [], imports_platform_outbox: false, uses_platform_cache: false };
+    return { errors: [], imports_platform_outbox: false, uses_platform_cache: false, uses_outbox_relay_batch: false };
   }
   const stdout = execFileSync(
     'go',
@@ -505,7 +506,67 @@ function extractDroppedLegacyTables(stmt, activeSearchPath) {
   return out;
 }
 
-function checkGoOutboxSql(root, importsPlatformOutbox, options = {}) {
+function stripSqlCommentsOnly(sql) {
+  let out = '';
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (ch === '-' && next === '-') {
+      out += ' ';
+      i += 2;
+      while (i < n && sql[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += ' ';
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') {
+          depth++;
+          i += 2;
+        } else if (sql[i] === '*' && sql[i + 1] === '/') {
+          depth--;
+          i += 2;
+        } else {
+          if (sql[i] === '\n') out += '\n';
+          i++;
+        }
+      }
+      continue;
+    }
+    if (ch === '\'') {
+      out += ch;
+      i++;
+      while (i < n) {
+        out += sql[i];
+        if (sql[i] === '\'' && sql[i + 1] === '\'') {
+          out += sql[i + 1];
+          i += 2;
+          continue;
+        }
+        if (sql[i] === '\'') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+const LEGACY_OUTBOX_SQLC_NAME_RE = /^--\s*name:\s*(ListPendingOutbox|PendingOutbox|ConfirmOutbox|ConfirmOutboxByEnvelopeID)\b/m;
+const LEGACY_OUTBOX_PG_NOTIFY_RE = /\bpg_notify\s*\(\s*'[^']*_outbox'|\bNOTIFY\s+"?[a-zA-Z0-9_]*_outbox\b/i;
+
+function checkGoOutboxSql(root, goReport, options = {}) {
+  const importsPlatformOutbox = typeof goReport === 'boolean' ? goReport : Boolean(goReport?.imports_platform_outbox);
+  const usesOutboxRelayBatch = typeof goReport === 'boolean' ? false : Boolean(goReport?.uses_outbox_relay_batch);
   const errors = [];
   const modPath = readGoModulePath(root);
   const isPlatform = modPath === 'github.com/StuHelper/stuhelper-platform';
@@ -525,6 +586,15 @@ function checkGoOutboxSql(root, importsPlatformOutbox, options = {}) {
     const migVersion = migMatch ? Number(migMatch[1]) : -1;
     const isInitialMig = isMigration && migVersion === 1;
     const isLaterMig = isMigration && migVersion > 1;
+    if (!isMigration) {
+      if (LEGACY_OUTBOX_SQLC_NAME_RE.test(raw)) {
+        errors.push(`GATE-GO-OUTBOX ${r}: legacy PendingOutbox/ConfirmOutbox polling port is forbidden; drive delivery exclusively via stuhelper-platform/outbox Queue.RelayBatch`);
+      }
+      const commentsStripped = stripSqlCommentsOnly(raw);
+      if (LEGACY_OUTBOX_PG_NOTIFY_RE.test(commentsStripped)) {
+        errors.push(`GATE-GO-OUTBOX ${r}: duplicate private pg_notify *_outbox channel is forbidden; let stuhelper-platform/outbox Queue.Enqueue notify`);
+      }
+    }
 
     let activeSql = raw;
     let gooseValid = true;
@@ -610,6 +680,9 @@ function checkGoOutboxSql(root, importsPlatformOutbox, options = {}) {
 
   if ((options.requireOutbox || hasOutboxEventsTable) && !importsPlatformOutbox) {
     errors.push('GATE-GO-OUTBOX: repository defines outbox_events or requires outbox but does not import github.com/StuHelper/stuhelper-platform/outbox');
+  }
+  if (options.requireOutboxRelay && (!importsPlatformOutbox || !usesOutboxRelayBatch)) {
+    errors.push('GATE-GO-OUTBOX: repository requires outbox relay but does not call stuhelper-platform/outbox Queue.RelayBatch');
   }
   return errors;
 }
@@ -843,6 +916,285 @@ function isAsyncComposableImport(source) {
   return /(?:^|\/)composables\/async(?:\.[cm]?[jt]s)?$/.test(source) || /^\.\/async(?:\.[cm]?[jt]s)?$/.test(source);
 }
 
+const VUE_QUERY_READ_COMPOSABLES = new Set([
+  'useQuery',
+  'useInfiniteQuery',
+  'useScopedQuery',
+  'useScopedInfiniteQuery',
+  'usePagedSearch',
+]);
+
+const URL_QUERY_COMPOSABLES = new Set([
+  'useOptionalRouteQuery',
+  'useEnumRouteQuery',
+  'useBooleanRouteQuery',
+  'useRouteQuery',
+  'useUrlParam',
+  'usePageFilters',
+]);
+
+const REQUIRED_URL_QUERY_VIEWS = {
+  '@stuhelper/admin': [
+    'src/features/academic/CatalogView.vue',
+    'src/features/academic/ImportView.vue',
+    'src/features/academic/TimetableView.vue',
+    'src/features/academic/TeacherSitesView.vue',
+    'src/features/academic/ModerationView.vue',
+    'src/features/avatar-review/AvatarReviewQueue.vue',
+    'src/features/resources/CategoriesView.vue',
+    'src/features/resources/DirectoriesView.vue',
+    'src/features/resources/ResourcesView.vue',
+    'src/features/storage/StorageView.vue',
+    'src/features/storage/ContributionsView.vue',
+    'src/features/storage/CustodyView.vue',
+    'src/features/billing/AccountView.vue',
+    'src/features/billing/MembershipsView.vue',
+    'src/features/legal/DocumentsView.vue',
+    'src/features/legal/VariablesView.vue',
+    'src/features/access/AuditView.vue',
+    'src/features/closures/ClosureAuditView.vue',
+    'src/features/information-query/AuditView.vue',
+    'src/features/feedback/FeedbackView.vue',
+    'src/features/verification/VerificationView.vue',
+  ],
+  '@stuhelper/web': [
+    'src/features/academic/DirectoryView.vue',
+    'src/features/academic/MyReviewsView.vue',
+    'src/features/academic/SubjectView.vue',
+    'src/features/favorites/FavoritesView.vue',
+    'src/features/resources/BrowseView.vue',
+    'src/features/resources/MyResourcesView.vue',
+    'src/features/search/CompareView.vue',
+    'src/features/search/SearchView.vue',
+  ],
+};
+
+function readPackageName(root) {
+  const pkgPath = path.join(root, 'package.json');
+  if (!fs.existsSync(pkgPath)) return '';
+  try {
+    return JSON.parse(fs.readFileSync(pkgPath, 'utf8')).name ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function extractVueTemplateText(content) {
+  const ast = parseVueTemplate(content, { parseMode: 'sfc' });
+  const parts = [];
+  for (const child of ast.children ?? []) {
+    if (child.type === VueNodeTypes.ELEMENT && child.tag === 'template') {
+      parts.push(child.loc?.source ?? '');
+    }
+  }
+  return parts.join('\n');
+}
+
+function isDataClientImport(source, importedName) {
+  if (source === '@stuhelper/sdk/domains' || source.startsWith('@stuhelper/sdk/domains/')) return true;
+  if (/(?:^|\/)(?:[a-zA-Z0-9_-]*[Aa]pi|http|sdk)(?:\.[cm]?[jt]s)?$/.test(source)) return true;
+  if (importedName === 'useSdk' || importedName === 'useHttp') return true;
+  return false;
+}
+
+function collectLocalFunctionBodies(rootNode) {
+  const fns = new Map();
+  function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (typeof node.type !== 'string') return;
+    if (node.type.startsWith(TS_TYPE_NODE_PREFIX) && !RUNTIME_TS_EXPRESSIONS.has(node.type)) return;
+    if (node.type === 'FunctionDeclaration' && node.id?.name) {
+      fns.set(node.id.name, node.async ? 'async' : node.body);
+    } else if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.init) {
+      if (node.init.type === 'ArrowFunctionExpression' || node.init.type === 'FunctionExpression') {
+        fns.set(node.id.name, node.init.async ? 'async' : node.init.body);
+      }
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'loc' || key === 'start' || key === 'end' || key === 'extra' || key === 'typeAnnotation' || key === 'typeParameters' || key === 'returnType') {
+        continue;
+      }
+      if (value && typeof value === 'object') walk(value);
+    }
+  }
+  walk(rootNode);
+  return fns;
+}
+
+function astContainsAsyncOrApiCall(node, localAsyncFns, dataClientBindings, visited = new Set()) {
+  let found = false;
+  if (node?.type === 'Identifier') {
+    if (dataClientBindings.has(node.name)) return true;
+    if (localAsyncFns.has(node.name) && !visited.has(node.name)) {
+      visited.add(node.name);
+      const fnBody = localAsyncFns.get(node.name);
+      return fnBody === 'async' || astContainsAsyncOrApiCall(fnBody, localAsyncFns, dataClientBindings, visited);
+    }
+    return false;
+  }
+  function visit(n) {
+    if (!n || typeof n !== 'object' || found) return;
+    if (Array.isArray(n)) {
+      for (const item of n) visit(item);
+      return;
+    }
+    if (typeof n.type !== 'string') return;
+    if (n.type.startsWith(TS_TYPE_NODE_PREFIX) && !RUNTIME_TS_EXPRESSIONS.has(n.type)) return;
+    if (n.type === 'AwaitExpression') {
+      found = true;
+      return;
+    }
+    if ((n.type === 'ArrowFunctionExpression' || n.type === 'FunctionExpression') && n.async) {
+      found = true;
+      return;
+    }
+    if (n.type === 'CallExpression' || n.type === 'OptionalCallExpression') {
+      const callee = n.callee;
+      if (callee?.type === 'Identifier') {
+        if (dataClientBindings.has(callee.name)) {
+          found = true;
+          return;
+        }
+        if (localAsyncFns.has(callee.name) && !visited.has(callee.name)) {
+          visited.add(callee.name);
+          const fnBody = localAsyncFns.get(callee.name);
+          if (fnBody === 'async' || astContainsAsyncOrApiCall(fnBody, localAsyncFns, dataClientBindings, visited)) {
+            found = true;
+            return;
+          }
+        }
+      } else if (isMemberExpr(callee)) {
+        const prop = staticPropertyName(callee);
+        if (prop === 'then' || prop === 'catch' || prop === 'finally') {
+          found = true;
+          return;
+        }
+        if (callee.object?.type === 'Identifier' && dataClientBindings.has(callee.object.name)) {
+          found = true;
+          return;
+        }
+      }
+    }
+    for (const [key, value] of Object.entries(n)) {
+      if (key === 'loc' || key === 'start' || key === 'end' || key === 'extra' || key === 'typeAnnotation' || key === 'typeParameters' || key === 'returnType') {
+        continue;
+      }
+      if (value && typeof value === 'object') visit(value);
+    }
+  }
+  visit(node);
+  return found;
+}
+
+function checkRequiredUrlQueryView(r, content, scripts) {
+  const templateText = r.endsWith('.vue') ? extractVueTemplateText(content) : '';
+  let invokedUrlQuery = false;
+  const boundVars = new Set();
+  const referencedIdentifiers = new Set();
+
+  for (const code of scripts) {
+    const ast = parseTsAst(code, r);
+    const urlBindings = new Set();
+    for (const node of ast.program.body) {
+      if (node.type !== 'ImportDeclaration' || node.importKind === 'type') continue;
+      for (const spec of node.specifiers) {
+        if (spec.importKind === 'type') continue;
+        const imported = spec.imported?.name ?? spec.imported?.value;
+        if (imported && URL_QUERY_COMPOSABLES.has(imported) && spec.local?.name) {
+          urlBindings.add(spec.local.name);
+        }
+      }
+    }
+    if (urlBindings.size === 0) continue;
+
+    // Collect call sites and their variable declarator targets.
+    const declarationIdNodes = new Set();
+    function walk(node, parent) {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item, node);
+        return;
+      }
+      if (typeof node.type !== 'string') return;
+      if (node.type.startsWith(TS_TYPE_NODE_PREFIX) && !RUNTIME_TS_EXPRESSIONS.has(node.type)) return;
+      if (node.type === 'ImportDeclaration') return;
+
+      if (
+        node.type === 'VariableDeclarator' &&
+        node.init &&
+        (node.init.type === 'CallExpression' || node.init.type === 'OptionalCallExpression') &&
+        node.init.callee?.type === 'Identifier' &&
+        urlBindings.has(node.init.callee.name)
+      ) {
+        invokedUrlQuery = true;
+        for (const name of collectPatternBindings(node.id)) {
+          boundVars.add(name);
+        }
+        // Mark identifier nodes inside node.id so they are not counted as reads.
+        (function markPattern(p) {
+          if (!p || typeof p !== 'object') return;
+          if (p.type === 'Identifier') declarationIdNodes.add(p);
+          for (const [k, v] of Object.entries(p)) {
+            if (k === 'loc' || k === 'start' || k === 'end' || k === 'extra' || k === 'typeAnnotation') continue;
+            if (Array.isArray(v)) v.forEach(markPattern);
+            else if (v && typeof v === 'object') markPattern(v);
+          }
+        })(node.id);
+      } else if (
+        (node.type === 'CallExpression' || node.type === 'OptionalCallExpression') &&
+        node.callee?.type === 'Identifier' &&
+        urlBindings.has(node.callee.name)
+      ) {
+        invokedUrlQuery = true;
+      }
+
+      if (node.type === 'Identifier' && !declarationIdNodes.has(node)) {
+        const isPropKey =
+          (parent?.type === 'MemberExpression' || parent?.type === 'OptionalMemberExpression') &&
+          !parent.computed &&
+          parent.property === node;
+        const isObjKey = parent?.type === 'ObjectProperty' && !parent.computed && !parent.shorthand && parent.key === node;
+        if (!isPropKey && !isObjKey) {
+          referencedIdentifiers.add(node.name);
+        }
+      }
+
+      for (const [key, value] of Object.entries(node)) {
+        if (key === 'loc' || key === 'start' || key === 'end' || key === 'extra' || key === 'typeAnnotation' || key === 'typeParameters' || key === 'returnType') {
+          continue;
+        }
+        if (value && typeof value === 'object') walk(value, node);
+      }
+    }
+    walk(ast.program, null);
+  }
+
+  if (!invokedUrlQuery) {
+    return `GATE-FE-QUERY ${r}: required non-PII view must bind filter/tab state via URL ?query (route-query/usePageFilters)`;
+  }
+  if (boundVars.size > 0) {
+    let usedAny = false;
+    for (const v of boundVars) {
+      if (referencedIdentifiers.has(v)) {
+        usedAny = true;
+        break;
+      }
+      if (templateText && new RegExp(`\\b${v}\\b`).test(templateText)) {
+        usedAny = true;
+        break;
+      }
+    }
+    if (!usedAny) {
+      return `GATE-FE-QUERY ${r}: URL ?query binding (${[...boundVars].join(', ')}) is declared but never read in script or template`;
+    }
+  }
+  return null;
+}
+
 function checkFeQuery(root) {
   const errors = [];
   if (fs.existsSync(path.join(root, 'src/api'))) {
@@ -879,34 +1231,59 @@ function checkFeQuery(root) {
     }
   }
 
+  const pkgName = readPackageName(root);
+  const requiredUrlViews = new Set(REQUIRED_URL_QUERY_VIEWS[pkgName] ?? []);
+
   const srcFiles = walkFiles(path.join(root, 'src'), (_, name) => /\.(?:vue|ts)$/.test(name) && !name.endsWith('.test.ts') && !name.endsWith('.d.ts'));
   for (const file of srcFiles) {
     const r = rel(root, file);
     const content = fs.readFileSync(file, 'utf8');
     const scripts = r.endsWith('.vue') ? extractVueScripts(content) : [content];
     const isLegalView = r === 'src/features/legal/LegalView.vue';
+    const isFeatureFile = r.startsWith('src/features/');
+
+    let fileImportsDataClient = false;
+    let fileCallsVueQuery = false;
+    let fileHasManualOnMountedFetch = false;
+
     for (const code of scripts) {
       const ast = parseTsAst(code, r);
       const asyncNamespaceBindings = new Set();
       const importedLocals = new Set();
+      const onMountedBindings = new Set();
+      const vueQueryBindings = new Set();
+      const dataClientBindings = new Set();
+      const localAsyncFns = collectLocalFunctionBodies(ast.program);
+
       for (const node of ast.program.body) {
         if (node.type !== 'ImportDeclaration' || node.importKind === 'type') continue;
         const src = node.source?.value ?? '';
         for (const spec of node.specifiers) {
           if (spec.importKind === 'type') continue;
-          if (spec.local?.name) importedLocals.add(spec.local.name);
+          const local = spec.local?.name;
+          if (local) importedLocals.add(local);
           const imported = spec.imported?.name ?? spec.imported?.value;
           if (imported === 'useAsync' || imported === 'usePaged') {
             errors.push(`GATE-FE-QUERY ${r}: forbidden import ${imported}; migrate to @tanstack/vue-query`);
           }
-          if (spec.type === 'ImportNamespaceSpecifier' && isAsyncComposableImport(src) && spec.local?.name) {
-            asyncNamespaceBindings.add(spec.local.name);
+          if (spec.type === 'ImportNamespaceSpecifier' && isAsyncComposableImport(src) && local) {
+            asyncNamespaceBindings.add(local);
+          }
+          if (src === 'vue' && imported === 'onMounted' && local) {
+            onMountedBindings.add(local);
+          }
+          if (imported && VUE_QUERY_READ_COMPOSABLES.has(imported) && local) {
+            vueQueryBindings.add(local);
+          }
+          if (local && isDataClientImport(src, imported)) {
+            fileImportsDataClient = true;
+            dataClientBindings.add(local);
           }
         }
       }
 
       const topLevelDecls = new Set([
-        ...[...importedLocals].filter(name => !asyncNamespaceBindings.has(name)),
+        ...[...importedLocals].filter(name => !asyncNamespaceBindings.has(name) && !onMountedBindings.has(name) && !vueQueryBindings.has(name)),
         ...collectBlockDeclarations(ast.program.body),
         ...collectHoistedVars(ast.program),
       ]);
@@ -920,6 +1297,20 @@ function checkFeQuery(root) {
           const prop = staticPropertyName(node);
           if (prop === 'useAsync' || prop === 'usePaged') {
             errors.push(`GATE-FE-QUERY ${r}: forbidden ${prop} reference; migrate to @tanstack/vue-query`);
+          }
+        }
+        if (
+          (node.type === 'CallExpression' || node.type === 'OptionalCallExpression') &&
+          node.callee?.type === 'Identifier' &&
+          !shadowed.has(node.callee.name)
+        ) {
+          if (vueQueryBindings.has(node.callee.name)) {
+            fileCallsVueQuery = true;
+          }
+          if (isFeatureFile && onMountedBindings.has(node.callee.name) && node.arguments?.length > 0) {
+            if (astContainsAsyncOrApiCall(node.arguments[0], localAsyncFns, dataClientBindings)) {
+              fileHasManualOnMountedFetch = true;
+            }
           }
         }
         if (
@@ -939,6 +1330,15 @@ function checkFeQuery(root) {
         }
       });
     }
+
+    if (isFeatureFile && fileImportsDataClient && fileHasManualOnMountedFetch && !fileCallsVueQuery) {
+      errors.push(`GATE-FE-QUERY ${r}: manual onMounted data fetching without TanStack Vue Query is forbidden`);
+    }
+
+    if (requiredUrlViews.has(r)) {
+      const urlErr = checkRequiredUrlQueryView(r, content, scripts);
+      if (urlErr) errors.push(urlErr);
+    }
   }
   return errors;
 }
@@ -953,11 +1353,45 @@ const NON_INVOCATION_PROPS = new Set([
   'bind',
 ]);
 
+function hasHardcodedApiV1Path(code, filename) {
+  const ast = parseTsAst(code, filename);
+  let found = false;
+  walkRuntimeScoped(ast.program, new Set(), (node) => {
+    if (found) return;
+    if (node.type === 'StringLiteral' && node.value.includes('/api/v1/')) {
+      found = true;
+    } else if (node.type === 'TemplateLiteral') {
+      if ((node.quasis ?? []).some(q => (q.value?.cooked ?? q.value?.raw ?? '').includes('/api/v1/'))) {
+        found = true;
+      }
+    }
+  });
+  return found;
+}
+
+function checkSdkInternal(root) {
+  const errors = [];
+  const srcFiles = walkFiles(path.join(root, 'src'), (_, name) => name.endsWith('.ts') && !name.endsWith('.test.ts') && !name.endsWith('.d.ts'));
+  for (const file of srcFiles) {
+    const r = rel(root, file);
+    if (r.startsWith('src/transport/') || r.startsWith('src/domains/') || r.startsWith('src/generated/')) {
+      continue;
+    }
+    const content = fs.readFileSync(file, 'utf8');
+    if (hasHardcodedApiV1Path(content, r)) {
+      errors.push(`GATE-SDK-INTERNAL ${r}: hardcoded /api/v1/ path in SDK top-level client is forbidden; delegate all requests through src/domains/* openapi-fetch clients`);
+    }
+  }
+  return errors;
+}
+
 function checkSdkDomains(root, options = {}) {
   const errors = [];
   if (fs.existsSync(path.join(root, 'contracts'))) {
     errors.push('GATE-SDK-DOMAINS: local contracts/ directory is forbidden; consume OpenAPI contracts via @stuhelper/sdk');
   }
+  const pkgName = readPackageName(root);
+  const isMiniprogram = pkgName === '@stuhelper/miniprogram' || fs.existsSync(path.join(root, 'project.config.json'));
   const srcFiles = walkFiles(path.join(root, 'src'), (_, name) => /\.(?:vue|ts)$/.test(name) && !name.endsWith('.test.ts') && !name.endsWith('.d.ts'));
   let invokedDomainClient = false;
   let invokedBatch = false;
@@ -965,6 +1399,14 @@ function checkSdkDomains(root, options = {}) {
   for (const file of srcFiles) {
     const r = rel(root, file);
     const content = fs.readFileSync(file, 'utf8');
+    if (
+      isMiniprogram &&
+      r.endsWith('.ts') &&
+      (r.startsWith('src/services/') || r.startsWith('src/pages/') || r.startsWith('src/packages/')) &&
+      hasHardcodedApiV1Path(content, r)
+    ) {
+      errors.push(`GATE-SDK-DOMAINS ${r}: hardcoded /api/v1/ path in miniprogram is forbidden; call runtime.sdk.<domain> instead`);
+    }
     const scripts = r.endsWith('.vue') ? extractVueScripts(content) : [content];
     for (const code of scripts) {
       const ast = parseTsAst(code, r);
@@ -1048,7 +1490,7 @@ export function checkStandards(directory, options = {}) {
     if (gate === 'go-sqlc') {
       errors.push(...checkGoSqlcStructure(root));
     } else if (gate === 'go-outbox') {
-      errors.push(...checkGoOutboxSql(root, goReport.imports_platform_outbox, options));
+      errors.push(...checkGoOutboxSql(root, goReport, options));
     } else if (gate === 'go-etag') {
       if (options.requireL3Cache && !goReport.uses_platform_cache) {
         errors.push('GATE-GO-ETAG: repository requires L3 cache but does not use github.com/StuHelper/stuhelper-platform/cache');
@@ -1057,6 +1499,8 @@ export function checkStandards(directory, options = {}) {
       errors.push(...checkFeQuery(root));
     } else if (gate === 'sdk-domains') {
       errors.push(...checkSdkDomains(root, options));
+    } else if (gate === 'sdk-internal') {
+      errors.push(...checkSdkInternal(root));
     }
   }
   return errors;
