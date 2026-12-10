@@ -557,13 +557,123 @@ func isTestHelperPath(rel string) bool {
 	return false
 }
 
+var pureCacheEncodeBuiltins = map[string]bool{
+	"append": true, "len": true, "cap": true, "make": true, "copy": true,
+	"min": true, "max": true, "clear": true, "new": true,
+	"string": true, "byte": true, "rune": true,
+	"int": true, "int32": true, "int64": true, "uint": true, "uint32": true, "uint64": true,
+}
+
+func isPureEncodingCall(call *ast.CallExpr, jsonAliases, transportAliases, pureStdAliases map[string]bool) (isPure bool, isEncode bool) {
+	if isSelectorCall(call, jsonAliases, "Marshal") || isSelectorCall(call, jsonAliases, "MarshalIndent") {
+		return true, true
+	}
+	if isTransportCall(call, transportAliases, "EncodeJSONPayload") {
+		return true, true
+	}
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		if pureCacheEncodeBuiltins[fn.Name] {
+			return true, false
+		}
+	case *ast.ArrayType:
+		// Type conversion such as []byte(x)
+		return true, false
+	case *ast.SelectorExpr:
+		if id, ok := fn.X.(*ast.Ident); ok && pureStdAliases[id.Name] {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func isReadThroughCacheGetCall(call *ast.CallExpr) (*ast.FuncLit, bool) {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Get" || len(call.Args) != 3 {
+		return nil, false
+	}
+	fn, ok := unwrapParen(call.Args[2]).(*ast.FuncLit)
+	if !ok || fn.Type == nil || fn.Body == nil {
+		return nil, false
+	}
+	if fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
+		return nil, false
+	}
+	if fn.Type.Results == nil || len(fn.Type.Results.List) != 2 {
+		return nil, false
+	}
+	return fn, true
+}
+
+func isShellCacheGetClosure(fn *ast.FuncLit, outerLocals map[string]bool, jsonAliases, transportAliases, pureStdAliases map[string]bool) bool {
+	if len(outerLocals) == 0 || fn == nil || fn.Body == nil {
+		return false
+	}
+	closureLocals := map[string]bool{}
+	for _, name := range collectFieldNames(fn.Type.Params) {
+		closureLocals[name] = true
+	}
+	for _, name := range collectFieldNames(fn.Type.Results) {
+		closureLocals[name] = true
+	}
+	hasEncode := false
+	hasNonPureCall := false
+	usesOuterLocal := false
+
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if hasNonPureCall {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			if node.Tok == token.DEFINE {
+				for _, lhs := range node.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						closureLocals[id.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, name := range node.Names {
+				if name.Name != "_" {
+					closureLocals[name.Name] = true
+				}
+			}
+		case *ast.CallExpr:
+			pure, enc := isPureEncodingCall(node, jsonAliases, transportAliases, pureStdAliases)
+			if !pure {
+				hasNonPureCall = true
+				return false
+			}
+			if enc {
+				hasEncode = true
+			}
+		case *ast.SelectorExpr:
+			// Inspect X only; Sel is a field/method name, not an outer variable reference.
+			if id, ok := node.X.(*ast.Ident); ok {
+				if outerLocals[id.Name] && !closureLocals[id.Name] {
+					usesOuterLocal = true
+				}
+			}
+		case *ast.Ident:
+			if outerLocals[node.Name] && !closureLocals[node.Name] {
+				usesOuterLocal = true
+			}
+		}
+		return true
+	})
+	return hasEncode && !hasNonPureCall && usesOuterLocal
+}
+
 // checkDoubleMarshal performs flow-sensitive, lexically scoped taint analysis within a function body.
 //   - Tracks json.Marshal results across short declarations (`:=`), `var` declarations, reassignments,
 //     and struct field assignments (`opts.ETagRevision = rev`).
 //   - Tracks per-request json.Marshal and transport.EncodeJSONPayload values flowing into RespondConditionalBytes.
 //   - Rejects shell loadBody/ComputeBody closures that return pre-loaded values without executing any call.
+//   - Rejects shell ReadThroughCache.Get closures that only serialize pre-loaded outer locals.
+//   - Rejects unhandled error returns from transport.RespondConditionalRevision.
 //   - Clears taint when a variable is overwritten with an untainted value (`rev = "7"`).
-func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAliases, transportAliases map[string]bool, rel string, fset *token.FileSet) []string {
+func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAliases, transportAliases, pureStdAliases map[string]bool, rel string, fset *token.FileSet) []string {
 	if body == nil {
 		return nil
 	}
@@ -584,6 +694,7 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 	encodeTaintedVars := map[string]bool{}
 	shellFuncVars := map[string]bool{}
 	shellOptsVars := map[string]bool{}
+	localVars := map[string]bool{}
 	var errs []string
 
 	exprIsTainted := func(e ast.Expr) bool {
@@ -721,6 +832,12 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 					errs = append(errs, fmt.Sprintf("GATE-GO-ETAG %s:%d: RespondConditionalBytes requires an L3 ReadThroughCache-backed EncodedPayload; per-request json.Marshal before 304 check is forbidden", rel, pos.Line))
 				}
 			}
+			if fnLit, isCacheGet := isReadThroughCacheGetCall(call); isCacheGet {
+				if isShellCacheGetClosure(fnLit, localVars, jsonAliases, transportAliases, pureStdAliases) {
+					pos := fset.Position(call.Pos())
+					errs = append(errs, fmt.Sprintf("GATE-GO-ETAG %s:%d: ReadThroughCache.Get loader closure only serializes pre-loaded outer data without executing the underlying read inside singleflight/LRU", rel, pos.Line))
+				}
+			}
 			return true
 		})
 	}
@@ -743,6 +860,7 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 			}
 			var targetID string
 			if isDefine {
+				localVars[id.Name] = true
 				if existing, exists := scope.frames[len(scope.frames)-1][id.Name]; exists {
 					targetID = existing
 				} else {
@@ -879,6 +997,7 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 						if id == "" {
 							continue
 						}
+						localVars[name.Name] = true
 						if idx == 0 {
 							if mt {
 								taintedVars[id] = true
@@ -906,6 +1025,7 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 						if id == "" || idx >= len(rhsFlags) {
 							continue
 						}
+						localVars[name.Name] = true
 						if rhsFlags[idx].mt {
 							taintedVars[id] = true
 						}
@@ -922,6 +1042,14 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 				}
 			}
 		case *ast.AssignStmt:
+			if len(s.Lhs) == 1 && len(s.Rhs) == 1 {
+				if id, ok := s.Lhs[0].(*ast.Ident); ok && id.Name == "_" {
+					if call, ok := unwrapParen(s.Rhs[0]).(*ast.CallExpr); ok && isTransportCall(call, transportAliases, "RespondConditionalRevision") {
+						pos := fset.Position(call.Pos())
+						errs = append(errs, fmt.Sprintf("GATE-GO-ETAG %s:%d: unhandled error from transport.RespondConditionalRevision; delegate loadBody errors to the module error mapper", rel, pos.Line))
+					}
+				}
+			}
 			// Evaluate ALL RHS expressions before applying ANY LHS writes (Go parallel assignment semantics).
 			for _, rhs := range s.Rhs {
 				walkExpr(rhs)
@@ -955,6 +1083,10 @@ func checkDoubleMarshal(recv, params *ast.FieldList, body *ast.BlockStmt, jsonAl
 				}
 			}
 		case *ast.ExprStmt:
+			if call, ok := unwrapParen(s.X).(*ast.CallExpr); ok && isTransportCall(call, transportAliases, "RespondConditionalRevision") {
+				pos := fset.Position(call.Pos())
+				errs = append(errs, fmt.Sprintf("GATE-GO-ETAG %s:%d: unhandled error from transport.RespondConditionalRevision; delegate loadBody errors to the module error mapper", rel, pos.Line))
+			}
 			walkExpr(s.X)
 		case *ast.ReturnStmt:
 			for _, r := range s.Results {
@@ -1509,6 +1641,7 @@ func main() {
 		jsonAliases := map[string]bool{}
 		transportAliases := map[string]bool{}
 		cacheAliases := map[string]bool{}
+		pureStdAliases := map[string]bool{}
 		pgxpoolAliases := map[string]bool{}
 		otelpgxAliases := map[string]bool{}
 		telemetryAliases := map[string]bool{}
@@ -1545,6 +1678,11 @@ func main() {
 			case "fmt":
 				if local != "_" && local != "." {
 					fmtAliases[local] = true
+					pureStdAliases[local] = true
+				}
+			case "crypto/sha256", "encoding/hex", "encoding/base64", "strconv", "strings", "bytes", "errors":
+				if local != "_" && local != "." {
+					pureStdAliases[local] = true
 				}
 			case "encoding/json":
 				if local != "_" && local != "." {
@@ -1613,15 +1751,15 @@ func main() {
 			if hasUnshadowedPackageCall(f, cacheAliases) || (isPlatform && strings.HasPrefix(rel, "cache/")) {
 				out.UsesPlatformCache = true
 			}
-			isPlatformTransport := isPlatform && strings.HasPrefix(rel, "transport/")
-			inHTTP := !isPlatformTransport && (strings.Contains(rel, "httpapi/") || strings.Contains(rel, "app/") || len(transportAliases) > 0)
+			isPlatformTransport := isPlatform && (strings.HasPrefix(rel, "transport/") || strings.HasPrefix(rel, "cache/"))
+			inHTTP := !isPlatformTransport && (strings.Contains(rel, "httpapi/") || strings.Contains(rel, "app/") || len(transportAliases) > 0 || len(cacheAliases) > 0)
 			if inHTTP {
 				ast.Inspect(f, func(n ast.Node) bool {
 					switch fn := n.(type) {
 					case *ast.FuncDecl:
-						out.Errors = append(out.Errors, checkDoubleMarshal(fn.Recv, fn.Type.Params, fn.Body, jsonAliases, transportAliases, rel, fset)...)
+						out.Errors = append(out.Errors, checkDoubleMarshal(fn.Recv, fn.Type.Params, fn.Body, jsonAliases, transportAliases, pureStdAliases, rel, fset)...)
 					case *ast.FuncLit:
-						out.Errors = append(out.Errors, checkDoubleMarshal(nil, fn.Type.Params, fn.Body, jsonAliases, transportAliases, rel, fset)...)
+						out.Errors = append(out.Errors, checkDoubleMarshal(nil, fn.Type.Params, fn.Body, jsonAliases, transportAliases, pureStdAliases, rel, fset)...)
 					}
 					return true
 				})

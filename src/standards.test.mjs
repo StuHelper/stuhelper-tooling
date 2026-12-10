@@ -140,11 +140,13 @@ test('GATE-GO-OUTBOX handles SQL comments/strings, exact schema/Up-section migra
   errs = checkStandards(dir, { gates: ['go-outbox'], requireOutbox: true });
   assert(errs.some(e => /migrates rows in one INSERT\.\.\.SELECT statement/.test(e)));
 
-  // Single later migration Up section with E'...' escape string, derived-table INSERT...SELECT copy, and multi-table DROP passes.
+  // Single later migration Up section with E'...' escape string, derived-table INSERT...SELECT copy, prune function, and multi-table DROP passes.
   writeFile(dir, 'postgres/migrations/00002_platform_outbox.sql', [
     '-- +goose Up',
     "SELECT E'it\\'s safe: CREATE TABLE reviews.outbox (id text)';",
     'CREATE TABLE IF NOT EXISTS reviews.outbox_events (id uuid PRIMARY KEY);',
+    'CREATE OR REPLACE FUNCTION reviews.prune_delivered_outbox(p_before timestamptz, p_limit integer) RETURNS bigint LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 0::bigint; $$;',
+    'REVOKE ALL ON FUNCTION reviews.prune_delivered_outbox(timestamptz, integer) FROM PUBLIC;',
     'INSERT INTO reviews.outbox_events (id) SELECT o.id FROM reviews.types t JOIN "reviews"."outbox" o ON t.id = o.id;',
     'DROP TABLE IF EXISTS reviews.old_receipts, "reviews"."outbox";',
   ].join('\n') + '\n');
@@ -395,4 +397,135 @@ export const catalog = createCatalogDomain({ transport: null as never });
 export const batcher = batchSdk.createCatalogObjectBatcher(async () => []);
 `);
   assert.deepEqual(checkStandards(dir, { gates: ['sdk-domains'] }), []);
+});
+
+test('GATE-GO-OUTBOX requires SECURITY DEFINER prune_delivered_outbox and REVOKE FROM PUBLIC for every outbox_events schema', (t) => {
+  const dir = makeTempDir(t);
+  writeFile(dir, 'go.mod', 'module github.com/StuHelper/stuhelper-demo\n\ngo 1.26.2\n');
+  writeFile(dir, 'postgres/outbox.go', 'package postgres\nimport _ "github.com/StuHelper/stuhelper-platform/outbox"\n');
+  writeFile(dir, 'postgres/migrations/00001_init.sql', '-- +goose Up\nCREATE TABLE demo.outbox_events (id uuid PRIMARY KEY);\n-- +goose Down\nDROP TABLE demo.outbox_events;\n');
+  const missing = checkStandards(dir, { gates: ['go-outbox'] });
+  assert(missing.some(e => /GATE-GO-OUTBOX demo: schema defines demo\.outbox_events without SECURITY DEFINER demo\.prune_delivered_outbox/.test(e)));
+
+  writeFile(
+    dir,
+    'postgres/migrations/00002_prune.sql',
+    `-- +goose Up
+CREATE OR REPLACE FUNCTION demo.prune_delivered_outbox(p_before timestamptz, p_limit integer)
+RETURNS bigint LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 0::bigint; $$;
+REVOKE ALL ON FUNCTION demo.prune_delivered_outbox(timestamptz, integer) FROM PUBLIC;
+-- +goose Down
+DROP FUNCTION IF EXISTS demo.prune_delivered_outbox(timestamptz, integer);
+`,
+  );
+  assert.deepEqual(checkStandards(dir, { gates: ['go-outbox'] }), []);
+});
+
+test('GATE-GO-ETAG rejects shell ReadThroughCache.Get closures and unhandled RespondConditionalRevision errors', (t) => {
+  const dir = makeTempDir(t);
+  writeFile(dir, 'go.mod', 'module github.com/StuHelper/stuhelper-demo\n\ngo 1.26.2\n');
+  writeFile(
+    dir,
+    'httpapi/handler.go',
+    `package httpapi
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"github.com/StuHelper/stuhelper-platform/cache"
+	"github.com/StuHelper/stuhelper-platform/transport"
+)
+type svc struct { c *cache.ReadThroughCache[string, transport.EncodedPayload] }
+func (s *svc) load(context.Context) (any, error) { return nil, nil }
+func (s *svc) bad(w http.ResponseWriter, r *http.Request) {
+	page, _ := s.load(r.Context())
+	_, _ = s.c.Get(r.Context(), "k", func(context.Context) (transport.EncodedPayload, error) {
+		raw, err := json.Marshal(page)
+		return transport.EncodedPayload{ETagRevision: "1", RawJSON: raw}, err
+	})
+	transport.RespondConditionalRevision(w, r, "scope", "1", false, func() (any, error) {
+		return s.load(r.Context())
+	})
+}
+`,
+  );
+  const errs = checkStandards(dir, { gates: ['go-etag'] });
+  assert(errs.some(e => /ReadThroughCache\.Get loader closure only serializes pre-loaded outer data/.test(e)));
+  assert(errs.some(e => /unhandled error from transport\.RespondConditionalRevision/.test(e)));
+
+  writeFile(
+    dir,
+    'httpapi/handler.go',
+    `package httpapi
+import (
+	"context"
+	"net/http"
+	"github.com/StuHelper/stuhelper-platform/cache"
+	"github.com/StuHelper/stuhelper-platform/transport"
+)
+type svc struct { c *cache.ReadThroughCache[string, transport.EncodedPayload] }
+func (s *svc) load(context.Context) (any, error) { return nil, nil }
+func (s *svc) good(w http.ResponseWriter, r *http.Request) error {
+	_, _ = s.c.Get(r.Context(), "k", func(ctx context.Context) (transport.EncodedPayload, error) {
+		page, err := s.load(ctx)
+		if err != nil {
+			return transport.EncodedPayload{}, err
+		}
+		return transport.EncodeJSONPayload("1", page)
+	})
+	if err := transport.RespondConditionalRevision(w, r, "scope", "1", false, func() (any, error) {
+		return s.load(r.Context())
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+`,
+  );
+  assert.deepEqual(checkStandards(dir, { gates: ['go-etag'] }), []);
+});
+
+test('GATE-FE-QUERY enforces async.ts setter state invariants for cleared and hasLoaded', (t) => {
+  const dir = makeTempDir(t);
+  writeFile(
+    dir,
+    'src/shared/composables/async.ts',
+    `import { computed, ref } from 'vue';
+export function useScopedQuery() {
+  const cleared = ref(false);
+  const hasLoaded = ref(false);
+  const data = computed({
+    get() { return undefined; },
+    set(next) {
+      if (cleared.value) return;
+      void next;
+    },
+  });
+  return { data };
+}
+`,
+  );
+  const errs = checkStandards(dir, { gates: ['fe-query'] });
+  assert(errs.some(e => /useScopedQuery data computed setter must reset cleared\.value = false and hasLoaded\.value = true/.test(e)));
+
+  writeFile(
+    dir,
+    'src/shared/composables/async.ts',
+    `import { computed, ref } from 'vue';
+export function useScopedQuery() {
+  const cleared = ref(false);
+  const hasLoaded = ref(false);
+  const data = computed({
+    get() { return undefined; },
+    set(next) {
+      if (next === undefined) return;
+      cleared.value = false;
+      hasLoaded.value = true;
+    },
+  });
+  return { data };
+}
+`,
+  );
+  assert.deepEqual(checkStandards(dir, { gates: ['fe-query'] }), []);
 });
