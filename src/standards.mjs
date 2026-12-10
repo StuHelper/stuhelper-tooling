@@ -563,6 +563,9 @@ function stripSqlCommentsOnly(sql) {
 
 const LEGACY_OUTBOX_SQLC_NAME_RE = /^--\s*name:\s*(ListPendingOutbox|PendingOutbox|ConfirmOutbox|ConfirmOutboxByEnvelopeID)\b/m;
 const LEGACY_OUTBOX_PG_NOTIFY_RE = /\bpg_notify\s*\(\s*'[^']*_outbox'|\bNOTIFY\s+"?[a-zA-Z0-9_]*_outbox\b/i;
+const CREATE_PRUNE_OUTBOX_FN_RE = /\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_]*))\s*\.\s*(?:"prune_delivered_outbox"|prune_delivered_outbox)\s*\(/i;
+const REVOKE_PRUNE_OUTBOX_FN_RE = /\bREVOKE\s+ALL\s+ON\s+FUNCTION\s+([\s\S]+?)\s+FROM\s+PUBLIC\b/i;
+const PRUNE_FN_SCHEMA_RE = /(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_]*))\s*\.\s*(?:"prune_delivered_outbox"|prune_delivered_outbox)\s*\(/gi;
 
 function checkGoOutboxSql(root, goReport, options = {}) {
   const importsPlatformOutbox = typeof goReport === 'boolean' ? goReport : Boolean(goReport?.imports_platform_outbox);
@@ -570,9 +573,11 @@ function checkGoOutboxSql(root, goReport, options = {}) {
   const errors = [];
   const modPath = readGoModulePath(root);
   const isPlatform = modPath === 'github.com/StuHelper/stuhelper-platform';
-  if (isPlatform) return errors;
 
   let hasOutboxEventsTable = false;
+  const outboxSchemas = new Set();
+  const pruneDefinerSchemas = new Set();
+  const pruneRevokedSchemas = new Set();
   const legacyInInitialByDir = new Map();
   const replacedLegacyByDir = new Map();
 
@@ -586,7 +591,7 @@ function checkGoOutboxSql(root, goReport, options = {}) {
     const migVersion = migMatch ? Number(migMatch[1]) : -1;
     const isInitialMig = isMigration && migVersion === 1;
     const isLaterMig = isMigration && migVersion > 1;
-    if (!isMigration) {
+    if (!isMigration && !isPlatform) {
       if (LEGACY_OUTBOX_SQLC_NAME_RE.test(raw)) {
         errors.push(`GATE-GO-OUTBOX ${r}: legacy PendingOutbox/ConfirmOutbox polling port is forbidden; drive delivery exclusively via stuhelper-platform/outbox Queue.RelayBatch`);
       }
@@ -622,8 +627,26 @@ function checkGoOutboxSql(root, goReport, options = {}) {
       for (const match of stmt.matchAll(QUALIFIED_OUTBOX_EVENTS_RE)) {
         hasOutboxEventsTable = true;
         const effSchema = pgIdent(match[1], match[2]) || activeSearchPath;
+        if (isMigration && effSchema) outboxSchemas.add(effSchema);
         if (!createdEventsOrder.has(effSchema)) createdEventsOrder.set(effSchema, idx);
       }
+
+      if (isMigration) {
+        const fnMatch = CREATE_PRUNE_OUTBOX_FN_RE.exec(stmt);
+        if (fnMatch && /\bSECURITY\s+DEFINER\b/i.test(stmt)) {
+          const fnSchema = pgIdent(fnMatch[1], fnMatch[2]);
+          if (fnSchema) pruneDefinerSchemas.add(fnSchema);
+        }
+        const revokeMatch = REVOKE_PRUNE_OUTBOX_FN_RE.exec(stmt);
+        if (revokeMatch) {
+          for (const m of revokeMatch[1].matchAll(PRUNE_FN_SCHEMA_RE)) {
+            const revSchema = pgIdent(m[1], m[2]);
+            if (revSchema) pruneRevokedSchemas.add(revSchema);
+          }
+        }
+      }
+
+      if (isPlatform) continue;
 
       for (const match of stmt.matchAll(CREATE_LEGACY_OUTBOX_RE)) {
         const schema = pgIdent(match[1], match[2]);
@@ -668,6 +691,14 @@ function checkGoOutboxSql(root, goReport, options = {}) {
       }
     }
   }
+
+  for (const schema of [...outboxSchemas].sort()) {
+    if (!pruneDefinerSchemas.has(schema) || !pruneRevokedSchemas.has(schema)) {
+      errors.push(`GATE-GO-OUTBOX ${schema}: schema defines ${schema}.outbox_events without SECURITY DEFINER ${schema}.prune_delivered_outbox(...) and REVOKE ALL FROM PUBLIC`);
+    }
+  }
+
+  if (isPlatform) return errors;
 
   for (const [dir, tables] of legacyInInitialByDir.entries()) {
     const replaced = replacedLegacyByDir.get(dir) ?? new Set();
@@ -1195,6 +1226,104 @@ function checkRequiredUrlQueryView(r, content, scripts) {
   return null;
 }
 
+function isRefValueMember(node, name) {
+  return (
+    node?.type === 'MemberExpression'
+    && !node.computed
+    && node.object?.type === 'Identifier'
+    && node.object.name === name
+    && node.property?.type === 'Identifier'
+    && node.property.name === 'value'
+  );
+}
+
+function exprContainsClearedValue(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (isRefValueMember(node, 'cleared')) return true;
+  if (node.type === 'LogicalExpression' || node.type === 'BinaryExpression') {
+    return exprContainsClearedValue(node.left) || exprContainsClearedValue(node.right);
+  }
+  if (node.type === 'UnaryExpression') return exprContainsClearedValue(node.argument);
+  return false;
+}
+
+function blockContainsReturn(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.type === 'ReturnStatement') return true;
+  if (node.type === 'BlockStatement') return node.body.some(st => st.type === 'ReturnStatement');
+  return false;
+}
+
+function checkAsyncComposableSetters(ast) {
+  const errors = [];
+  const targets = {
+    useScopedQuery: 'data',
+    useScopedInfiniteQuery: 'items',
+  };
+  const fnNodes = new Map();
+  for (const node of ast.program.body) {
+    const decl = node.type === 'ExportNamedDeclaration' ? node.declaration : node;
+    if (decl?.type === 'FunctionDeclaration' && decl.id?.name && targets[decl.id.name]) {
+      fnNodes.set(decl.id.name, decl.body);
+    }
+  }
+  for (const [fnName, varName] of Object.entries(targets)) {
+    const body = fnNodes.get(fnName);
+    if (!body?.body) continue;
+    for (const stmt of body.body) {
+      if (stmt.type !== 'VariableDeclaration') continue;
+      for (const decl of stmt.declarations) {
+        if (decl.id?.type !== 'Identifier' || decl.id.name !== varName) continue;
+        const init = decl.init;
+        if (init?.type !== 'CallExpression' || init.callee?.type !== 'Identifier' || init.callee.name !== 'computed') continue;
+        const arg0 = init.arguments?.[0];
+        if (arg0?.type !== 'ObjectExpression') continue;
+        const setProp = arg0.properties.find(p =>
+          (p.type === 'ObjectMethod' || p.type === 'ObjectProperty')
+          && !p.computed
+          && p.key?.type === 'Identifier'
+          && p.key.name === 'set',
+        );
+        if (!setProp) continue;
+        const setBody = setProp.type === 'ObjectMethod' ? setProp.body : setProp.value?.body;
+        if (!setBody || setBody.type !== 'BlockStatement') continue;
+
+        let dropsOnCleared = false;
+        let resetsCleared = false;
+        let setsHasLoaded = false;
+        const inspect = (n) => {
+          if (!n || typeof n !== 'object') return;
+          if (n.type === 'IfStatement' && exprContainsClearedValue(n.test) && blockContainsReturn(n.consequent)) {
+            dropsOnCleared = true;
+          }
+          if (n.type === 'AssignmentExpression' && n.operator === '=') {
+            if (isRefValueMember(n.left, 'cleared') && n.right?.type === 'BooleanLiteral' && n.right.value === false) {
+              resetsCleared = true;
+            }
+            if (isRefValueMember(n.left, 'hasLoaded') && n.right?.type === 'BooleanLiteral' && n.right.value === true) {
+              setsHasLoaded = true;
+            }
+          }
+          for (const key of Object.keys(n)) {
+            if (key === 'loc' || key === 'start' || key === 'end' || key === 'leadingComments' || key === 'trailingComments') continue;
+            const val = n[key];
+            if (Array.isArray(val)) {
+              for (const child of val) inspect(child);
+            } else if (val && typeof val === 'object' && typeof val.type === 'string') {
+              inspect(val);
+            }
+          }
+        };
+        inspect(setBody);
+        if (dropsOnCleared || !resetsCleared || !setsHasLoaded) {
+          errors.push(`GATE-FE-QUERY src/shared/composables/async.ts: ${fnName} ${varName} computed setter must reset cleared.value = false and hasLoaded.value = true without dropping writes when cleared.value is true`);
+        }
+      }
+    }
+  }
+  return errors;
+}
+
 function checkFeQuery(root) {
   const errors = [];
   if (fs.existsSync(path.join(root, 'src/api'))) {
@@ -1204,6 +1333,7 @@ function checkFeQuery(root) {
   const asyncFile = path.join(root, 'src/shared/composables/async.ts');
   if (fs.existsSync(asyncFile)) {
     const ast = parseTsAst(fs.readFileSync(asyncFile, 'utf8'), 'src/shared/composables/async.ts');
+    errors.push(...checkAsyncComposableSetters(ast));
     for (const node of ast.program.body) {
       if (node.type === 'ExportAllDeclaration') {
         errors.push('GATE-FE-QUERY src/shared/composables/async.ts: forbidden wildcard re-export (export *); export explicit Vue Query wrappers only');
