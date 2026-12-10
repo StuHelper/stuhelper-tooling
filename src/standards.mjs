@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseBabel } from '@babel/parser';
-import { baseParse as parseVueTemplate, NodeTypes as VueNodeTypes } from '@vue/compiler-dom';
+import { parse as parseVueTemplate, NodeTypes as VueNodeTypes } from '@vue/compiler-dom';
 import { parse as parseYaml } from 'yaml';
 
 export const ALL_GATES = [
