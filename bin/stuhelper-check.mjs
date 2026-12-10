@@ -22,6 +22,7 @@ try {
     gates: { type: 'string' },
     'require-l3-cache': { type: 'boolean' },
     'require-outbox': { type: 'boolean' },
+    'require-outbox-relay': { type: 'boolean' },
   } });
 } catch (error) {
   await reported('check', () => { throw error; });
@@ -37,6 +38,7 @@ if (parsed) await reported(parsed.positionals[0] || 'check', async () => {
     gates: ['standards'],
     'require-l3-cache': ['standards'],
     'require-outbox': ['standards'],
+    'require-outbox-relay': ['standards'],
   };
   for (const name of Object.keys(values)) {
     if (!owners[name].includes(command)) throw new Error(`--${name} is only supported by ${owners[name].join(' or ')}`);
@@ -61,6 +63,7 @@ if (parsed) await reported(parsed.positionals[0] || 'check', async () => {
       gates,
       requireL3Cache: Boolean(values['require-l3-cache']),
       requireOutbox: Boolean(values['require-outbox']),
+      requireOutboxRelay: Boolean(values['require-outbox-relay']),
     });
     if (errors.length) throw new AggregateError(errors, errors.join('\n'));
   }

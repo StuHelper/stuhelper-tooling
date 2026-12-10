@@ -18,6 +18,9 @@ inputs:
   postgres:
     description: Prepare the pinned PostgreSQL server and client major version
     default: 'false'
+  go-mod-download-dirs:
+    description: Optional newline-separated Go module directories to warm with retried go mod download (public repos default to . when go.mod exists)
+    default: ''
 runs:
   using: composite
   steps:
@@ -123,6 +126,21 @@ runs:
       if: inputs.postgres == 'true'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/postgres.sh"
+    - name: Warm public Go module cache with retries
+      if: inputs.go-version-file != '' && github.event.repository.private == false
+      shell: bash
+      env:
+        GO_MOD_DOWNLOAD_DIRS: ${{ inputs.go-mod-download-dirs }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$GO_MOD_DOWNLOAD_DIRS" ]]; then
+          while IFS= read -r dir; do
+            [[ -z "$dir" ]] && continue
+            bash "$GITHUB_ACTION_PATH/go-mod-download.sh" "$dir"
+          done <<< "$GO_MOD_DOWNLOAD_DIRS"
+        elif [[ -f go.mod ]]; then
+          bash "$GITHUB_ACTION_PATH/go-mod-download.sh" .
+        fi
     - name: Summarize toolchain environment
       if: always()
       shell: bash

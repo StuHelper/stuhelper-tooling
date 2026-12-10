@@ -327,3 +327,15 @@ test('each table cell diagnostic uses its own source row', t => {
     'docs/spec/a.md:12: unfilled prose placeholder',
   ]);
 });
+
+test('forbidden buzzwords are flagged in prose/headings/tables while inline code and URLs are skipped', t => {
+  const root = fixture(t, {
+    'README.md': '# 赋能说明\n\n这里保留 `基线` 与 [链接](https://example.invalid/闭环)，但正文提到收口与底座。\n\n| 列 |\n| --- |\n| 态势大盘 |\n',
+  });
+  const errors = checkDocs(root).errors;
+  assert.equal(errors.length, 4);
+  assert(errors.some(e => /README\.md:1: avoid buzzword "赋能"/.test(e)));
+  assert(errors.some(e => /README\.md:3: avoid buzzword "收口"/.test(e)));
+  assert(errors.some(e => /README\.md:3: avoid buzzword "底座"/.test(e)));
+  assert(errors.some(e => /README\.md:7: avoid buzzword "态势大盘"/.test(e)));
+});
