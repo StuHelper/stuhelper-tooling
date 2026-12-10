@@ -57,6 +57,17 @@ test('GATE-GO-PGXPOOL uses official Go AST to catch quoted/raw imports, relative
   writeFile(plat, 'go.mod', 'module "github.com/StuHelper/stuhelper-platform"\n\ngo 1.27.4\n');
   writeFile(plat, 'migrate/migrate.go', 'package migrate\nimport "github.com/jackc/pgx/v5/stdlib"\nvar _ = stdlib.OpenDBFromPool\n');
   assert.deepEqual(checkStandards(plat, { gates: ['go-pgxpool'] }), []);
+
+  // Verification Oracle adapter paths may use database/sql (for go-ora), never pgx/v5/stdlib.
+  const ver = makeTempDir(t);
+  writeFile(ver, 'go.mod', 'module github.com/StuHelper/stuhelper-verification\n\ngo 1.27.4\n');
+  writeFile(ver, 'adapters/oracledata/repository/source.go', 'package repository\nimport "database/sql"\nvar _ *sql.DB\n');
+  writeFile(ver, 'adapters/tools/oracle-sync/connector.go', 'package main\nimport "database/sql"\nvar _ *sql.DB\n');
+  assert.deepEqual(checkStandards(ver, { gates: ['go-pgxpool'] }), []);
+  writeFile(ver, 'adapters/oracledata/repository/bad.go', 'package repository\nimport _ "github.com/jackc/pgx/v5/stdlib"\n');
+  writeFile(ver, 'postgres/bad.go', 'package postgres\nimport "database/sql"\nvar _ *sql.DB\n');
+  const verErrs = checkStandards(ver, { gates: ['go-pgxpool'] });
+  assert.equal(verErrs.length, 2);
 });
 
 test('GATE-GO-SQLC validates goose directives, sqlc.yaml schema, scoped constants, SELECT 1, and natural prose', (t) => {
