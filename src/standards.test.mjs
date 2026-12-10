@@ -269,7 +269,7 @@ test('GATE-FE-QUERY uses Vue compiler & Babel scope for async.ts exports, comput
   const clean = makeTempDir(t);
   writeFile(clean, 'src/shared/composables/async.ts', 'export function useScopedQuery() {}\n');
   writeFile(clean, 'src/demo.ts', 'import { history } from "./history";\nconst paginator = { usePaged() { return true; } };\nexport const ok = paginator.usePaged();\nexport function localHistory() { history.pushState(); }\n');
-  writeFile(clean, 'src/generic.vue', '<script setup lang="ts">\nconst value = ref<string>("");\nexport { value };\n</script>\n');
+  writeFile(clean, 'src/generic.vue', '<script setup lang="ts">\nconst value = ref<string>("");\nexport { value };\n</script>\n<template>\n  <img src="/brand.png" alt="">\n  <input type="text">\n  <br>\n</template>\n');
   writeFile(clean, 'src/commented.vue', '<template><div /></template>\n<!-- <script setup lang="ts">history.replaceState({}, "");</script> -->\n');
   writeFile(clean, 'src/components/BackLink.vue', '<script setup lang="ts">\n// history.replaceState({}, "")\nconst hasBack = window.history.state !== null && Boolean(window.history.state?.back);\n</script>\n');
   writeFile(clean, 'src/features/legal/LegalView.vue', '<script setup lang="ts">\nwindow.history.replaceState(window.history.state, "", "#s1");\n</script>\n');
