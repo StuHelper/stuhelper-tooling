@@ -1656,9 +1656,9 @@ func main() {
 			case "database/sql", "github.com/jackc/pgx/v5/stdlib":
 				if gateSet["go-pgxpool"] {
 					isPlatformMigrate := isPlatform && strings.HasPrefix(rel, "migrate/") && !strings.Contains(strings.TrimPrefix(rel, "migrate/"), "/")
-					isVerificationOracle := impPath == "database/sql" && modPath == "github.com/StuHelper/stuhelper-verification" &&
-						(strings.HasPrefix(rel, "adapters/oracledata/") || strings.HasPrefix(rel, "adapters/tools/oracle-sync/"))
-					if !isPlatformMigrate && !isVerificationOracle {
+					isVerificationExternalSQL := impPath == "database/sql" && modPath == "github.com/StuHelper/stuhelper-verification" &&
+						(strings.HasPrefix(rel, "adapters/oracledata/") || strings.HasPrefix(rel, "adapters/tools/oracle-sync/") || strings.HasPrefix(rel, "adapters/boyasync/"))
+					if !isPlatformMigrate && !isVerificationExternalSQL {
 						pos := fset.Position(imp.Pos())
 						out.Errors = append(out.Errors, fmt.Sprintf("GATE-GO-PGXPOOL %s:%d: forbidden import %q; use github.com/jackc/pgx/v5/pgxpool directly", rel, pos.Line, impPath))
 					}
