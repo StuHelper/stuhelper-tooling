@@ -105,3 +105,11 @@ test('workflows subcommand enables -color only for TTY or GitHub Actions', t => 
   assert.equal(ci.status, 0, ci.stderr);
   assert.deepEqual(fs.readFileSync(argsLog, 'utf8').trim().split('\n'), ['-color', '-format', '{{json .}}', '-shellcheck=', '-pyflakes=']);
 });
+
+test('node checks compare isolated generated files to the same base as documentation', () => {
+  for (const name of ['node-checks.yml', 'node-checks-private.yml']) {
+    const {env} = readWorkflow(name).jobs.check;
+    assert.ok(env.CONTRACT_BASE_REF);
+    assert.equal(env.CONTRACT_BASE_REF, env.DOCS_BASE_REF);
+  }
+});
