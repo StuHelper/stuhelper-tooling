@@ -38,7 +38,7 @@ runs:
           identity=$(id -un)
           printf 'USER=%s\nLOGNAME=%s\n' "$identity" "$identity" >> "$GITHUB_ENV"
         fi
-    - uses: StuHelper/stuhelper-tooling/actions/setup@v0.1.19
+    - uses: StuHelper/stuhelper-tooling/actions/setup@v0.1.20
       with:
         go-version-file: ${{ inputs.go-version-file }}
         postgres: ${{ inputs.postgres }}
@@ -61,7 +61,20 @@ runs:
         fi
         printf 'GOPRIVATE=github.com/StuHelper/*\n' >> "$GITHUB_ENV"
         gh auth setup-git --hostname github.com
-        go mod download
+        attempt=1
+        delay=2
+        while true; do
+          if GOPROXY="${GOPROXY:-https://proxy.golang.org,direct}" go mod download; then
+            break
+          fi
+          status=$?
+          if (( attempt >= 3 )); then
+            exit "$status"
+          fi
+          sleep "$delay"
+          attempt=$((attempt + 1))
+          delay=$((delay * 2))
+        done
     - name: Install locked tools
       shell: bash
       run: pnpm install --frozen-lockfile

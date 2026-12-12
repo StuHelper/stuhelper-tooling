@@ -18,7 +18,7 @@
     "vue-eslint-parser": "10.4.1"
   },
   "packageManager": "pnpm@10.33.4",
-  "version": "0.1.19",
+  "version": "0.1.20",
   "files": [
     "bin",
     "src",
@@ -31,6 +31,7 @@
     "./contracts": "./src/contracts.mjs",
     "./docs": "./src/docs/check-docs.mjs",
     "./i18n": "./src/i18n/check-i18n.mjs",
+    "./standards": "./src/standards.mjs",
     "./presets/frontend-eslint": "./presets/frontend-eslint.mjs"
   },
   "dependencies": {

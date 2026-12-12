@@ -11,11 +11,18 @@ import { checkDocs } from '../src/docs/check-docs.mjs';
 import { lintMarkdown } from '../src/docs/lint-markdown.mjs';
 import { check as checkI18n } from '../src/i18n/check-i18n.mjs';
 import { checkStaged } from '../src/staged.mjs';
+import { checkStandards } from '../src/standards.mjs';
 
 let parsed;
 try {
   parsed = parseArgs({ allowPositionals: true, options: {
-    glossary: { type: 'string' }, eslint: { type: 'boolean' }, write: { type: 'boolean' },
+    glossary: { type: 'string' },
+    eslint: { type: 'boolean' },
+    write: { type: 'boolean' },
+    gates: { type: 'string' },
+    'require-l3-cache': { type: 'boolean' },
+    'require-outbox': { type: 'boolean' },
+    'require-outbox-relay': { type: 'boolean' },
   } });
 } catch (error) {
   await reported('check', () => { throw error; });
@@ -24,7 +31,15 @@ try {
 if (parsed) await reported(parsed.positionals[0] || 'check', async () => {
   const { positionals: [command, ...extra], values } = parsed;
   if (extra.length) throw new Error('Unexpected positional argument');
-  const owners = { glossary: ['docs', 'staged'], eslint: ['staged'], write: ['locale-policy'] };
+  const owners = {
+    glossary: ['docs', 'staged'],
+    eslint: ['staged'],
+    write: ['locale-policy'],
+    gates: ['standards'],
+    'require-l3-cache': ['standards'],
+    'require-outbox': ['standards'],
+    'require-outbox-relay': ['standards'],
+  };
   for (const name of Object.keys(values)) {
     if (!owners[name].includes(command)) throw new Error(`--${name} is only supported by ${owners[name].join(' or ')}`);
   }
@@ -42,6 +57,16 @@ if (parsed) await reported(parsed.positionals[0] || 'check', async () => {
     else assert.deepEqual(JSON.parse(fs.readFileSync('locale-policy.json', 'utf8')), source, 'Generated locale-policy.json differs; run stuhelper-check locale-policy --write');
   }
   else if (command === 'staged') await checkStaged(process.cwd(), { eslint: values.eslint, glossary: values.glossary });
+  else if (command === 'standards') {
+    const gates = (values.gates || '').split(',').map(s => s.trim()).filter(Boolean);
+    const errors = checkStandards(process.cwd(), {
+      gates,
+      requireL3Cache: Boolean(values['require-l3-cache']),
+      requireOutbox: Boolean(values['require-outbox']),
+      requireOutboxRelay: Boolean(values['require-outbox-relay']),
+    });
+    if (errors.length) throw new AggregateError(errors, errors.join('\n'));
+  }
   else if (command === 'workflows') {
     const result = spawnSync('actionlint', [...(process.stdout.isTTY || process.env.GITHUB_ACTIONS === 'true' ? ['-color'] : []), '-format', '{{json .}}', '-shellcheck=', '-pyflakes='], { encoding: 'utf8' });
     if (result.error) throw result.error;
@@ -52,5 +77,5 @@ if (parsed) await reported(parsed.positionals[0] || 'check', async () => {
       throw new AggregateError(messages, messages.join('\n'));
     }
   }
-  else throw new Error('Use repository, contracts, docs [--glossary FILE], i18n, locale-policy [--write], staged [--eslint] [--glossary FILE], or workflows.');
+  else throw new Error('Use repository, contracts, docs [--glossary FILE], i18n, locale-policy [--write], staged [--eslint] [--glossary FILE], standards --gates=LIST, or workflows.');
 });
