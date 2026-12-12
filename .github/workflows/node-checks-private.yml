@@ -28,7 +28,7 @@ jobs:
       DOCS_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
       CONTRACT_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
     steps:
-      - uses: StuHelper/stuhelper-tooling/actions/repository-check@v0.1.13
+      - uses: StuHelper/stuhelper-tooling/actions/repository-check@v0.1.19
         with:
           setup-command: ${{ inputs.setup-command }}
           check-command: ${{ inputs.check-command }}
