@@ -35,7 +35,7 @@
     "./presets/frontend-eslint": "./presets/frontend-eslint.mjs"
   },
   "dependencies": {
-    "@babel/parser": "7.29.9",
+    "@babel/parser": "8.1.6",
     "@vue/compiler-dom": "3.5.44",
     "github-slugger": "2.0.0",
     "markdown-it": "15.0.3",
