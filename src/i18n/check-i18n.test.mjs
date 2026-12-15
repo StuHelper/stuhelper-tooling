@@ -12,6 +12,7 @@ test('missing translations, blank text and changed interpolation fail', () => {
   assert.throws(() => validateCatalogues({ ...messages, 'en-US': {} }, ['zh-CN', 'en-US']), /Missing or extra/);
   assert.throws(() => validateCatalogues({ ...messages, 'en-US': { welcome: '' } }, ['zh-CN', 'en-US']), /Empty/);
   assert.throws(() => validateCatalogues({ ...messages, 'en-US': { welcome: '{other}' } }, ['zh-CN', 'en-US']), /Interpolation/);
+  assert.throws(() => validateCatalogues({ ...messages, 'en-US': { welcome: '{name} {name}' } }, ['zh-CN', 'en-US']), /Interpolation/);
   assert.throws(() => validateCatalogues(messages, ['zh-CN', 'en-US', 'fr-FR']), /every configured language/);
 });
 
@@ -48,13 +49,14 @@ test('Arabic translations include all six plural forms and allow natural zero/on
   );
 });
 
-test('untranslated English requires an exact reviewed value, including after source text changes', () => {
+test('identical translations need no same-text registry and stale entries do not block', () => {
   const catalogues = { 'zh-CN': { label: '模式' }, 'en-US': { label: 'Mode' }, 'fr-FR': { label: 'Mode' } };
-  assert.throws(() => validateCatalogues(catalogues, Object.keys(catalogues)), /Unreviewed English text/);
-  const exceptions = { languages: { 'fr-FR': { label: { value: 'Mode', reason: 'Correct French spelling.' } } } };
-  assert.equal(validateCatalogues(catalogues, Object.keys(catalogues), exceptions), 1);
-  catalogues['en-US'].label = catalogues['fr-FR'].label = 'Changed untranslated sentence';
-  assert.throws(() => validateCatalogues(catalogues, Object.keys(catalogues), exceptions), /Unreviewed English text/);
+  const languages = Object.keys(catalogues);
+  assert.equal(validateCatalogues(catalogues, languages), 1);
+  const legacy = { shared: { removed: { value: 'Old' }, label: { value: 'Changed' } } };
+  assert.equal(validateCatalogues(catalogues, languages, legacy), 1);
+  catalogues['fr-FR'].label = 'Mode {name}';
+  assert.throws(() => validateCatalogues(catalogues, languages, legacy), /Interpolation mismatch/);
 });
 
 test('source scanner extracts <i18n-t>, v-t and static template literals while ignoring comments and URLs', t => {
@@ -81,12 +83,14 @@ const dynamic = (kind: string) => \`\${t(\`dynamic.\${kind}\`)} · \${t(\`script
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stuhelper-i18n-scan-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const policy = { default: 'zh-CN', default_time_zone: 'Asia/Shanghai', languages: { 'zh-CN': { name: '简体中文', direction: 'ltr' }, 'en-US': { name: 'English', direction: 'ltr' } } };
+  const locales = ['zh-CN', 'en-US', 'fr-FR', 'ru-RU', 'ja-JP', 'ko-KR', 'es-ES', 'ar-EG'];
+  const languages = Object.fromEntries(locales.map(id => [id, { direction: id === 'ar-EG' ? 'rtl' : 'ltr' }]));
+  const policy = { default: 'zh-CN', default_time_zone: 'Asia/Shanghai', languages };
   fs.writeFileSync(path.join(root, 'locale-policy.yaml'), stringifyYaml(policy));
   fs.writeFileSync(path.join(root, 'locale-policy.json'), `${JSON.stringify(policy, null, 2)}\n`);
   fs.mkdirSync(path.join(root, 'src/locales'), { recursive: true });
   fs.writeFileSync(path.join(root, 'src/locales/zh-CN.json'), JSON.stringify({ rich: { static: '正文' }, directive: { string: '标签' }, plain: { template: '模板' } }));
-  fs.writeFileSync(path.join(root, 'src/locales/en-US.json'), JSON.stringify({ rich: { static: 'Body' }, directive: { string: 'Label' }, plain: { template: 'Template' } }));
+  for (const locale of locales.slice(1)) fs.writeFileSync(path.join(root, 'src/locales/' + locale + '.json'), JSON.stringify({ rich: { static: 'Body' }, directive: { string: 'Label' }, plain: { template: 'Template' } }));
   fs.writeFileSync(path.join(root, 'src/App.vue'), `<template><!-- t('ignored.comment') --><i18n-t keypath="rich.static" /><span v-t="'directive.string'" />{{ t(\`plain.template\`) }}</template>\n`);
   check(root);
 

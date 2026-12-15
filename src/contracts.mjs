@@ -186,6 +186,10 @@ function checkIsolatedGenEdits(root, files, requestedBase, env = process.env) {
   const diffOut = execFileSync('git', ['-C', root, 'diff', '--name-only', base, '-z'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024 });
   const untrackedOut = execFileSync('git', ['-C', root, 'ls-files', '--others', '--exclude-standard', '-z'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024 });
   const changed = [...new Set([...diffOut.split('\0'), ...untrackedOut.split('\0')].filter(Boolean))];
+  return checkGeneratedEdits(changed, files);
+}
+
+export function checkGeneratedEdits(changed, files = changed) {
   const modifiedGen = changed.filter(file => /\.gen\.(?:[cm]?[jt]s|go)$/.test(file) && files.includes(file));
   if (!modifiedGen.length) return [];
   if (changed.some(isContractOrGeneratorDriver)) return [];

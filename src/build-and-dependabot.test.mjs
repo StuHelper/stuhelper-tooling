@@ -49,7 +49,10 @@ test('make build checks all .mjs and .sh syntax and verifies pnpm pack whitelist
     }, null, 2),
   );
   fs.copyFileSync(path.join(root, 'Makefile'), path.join(fixture, 'Makefile'));
+  const retired = path.join(fixture, 'bin/retired.go');
+  fs.writeFileSync(retired, 'package main');
   execFileSync('git', ['add', '.'], { cwd: fixture });
+  fs.unlinkSync(retired);
 
   const failed = spawnSync('make', ['build'], { cwd: fixture, encoding: 'utf8' });
   assert.notEqual(failed.status, 0);

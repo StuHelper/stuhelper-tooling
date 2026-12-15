@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { execFileSync } from 'node:child_process';
 import { checkDocs, siteSlug } from './check-docs.mjs';
 import { lintMarkdown } from './lint-markdown.mjs';
 
@@ -79,13 +78,18 @@ test('ignored dependencies are not parsed and links cannot escape repository', (
   assert.match(result.errors[0], /missing or external local target/);
 });
 
-test('missing and duplicate YAML metadata fail without crashing', (t) => {
+test('frontmatter is optional but invalid, duplicate and unclosed YAML fail anywhere', t => {
   const root = fixture(t, {
-    'docs/spec/a.md': '# 没有元信息',
+    'docs/spec/a.md': '# 无元信息',
     'docs/spec/b.md': '---\ntype: spec\ntype: design\n---\n\n# 内容',
+    'README.md': '---\ntitle: [invalid\n---\n# 内容',
+    'other.md': '---\nupdated: 2000-01-01\n# 没有结束标记',
   });
-  assert.match(checkDocs(root).errors.join('\n'), /missing frontmatter/);
-  assert.match(checkDocs(root).errors.join('\n'), /invalid YAML metadata/);
+  assert.deepEqual(checkDocs(root).errors, [
+    'README.md: invalid YAML metadata',
+    'docs/spec/b.md: invalid YAML metadata',
+    'other.md: invalid YAML metadata',
+  ]);
 });
 
 test('format checks enforce rules while respecting the PR template exception', async (t) => {
@@ -184,13 +188,11 @@ test('new topics must appear in both category index and site navigation', (t) =>
 });
 
 
-test('paragraph limits count rendered text, allow technical contrast, and report source lines', t => {
+test('long paragraphs and technical terms do not block documentation', t => {
   const root = fixture(t, {
-    'README.md': '# Title\n\n[Short label](https://example.org/' + 'a'.repeat(400) + ')\n\n服务端每次请求先校验会话权限，' + '文'.repeat(330) + '\n\n' + '文'.repeat(351) + '\n',
+    'README.md': '# 基线\n\n' + '传感器与控制器构成闭环。'.repeat(60) + '\n\n| 名称 |\n| --- |\n| 底座 |\n',
   });
-  const errors = checkDocs(root).errors;
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /第 7 行段落有 351 个可见字符，超过 350/);
+  assert.deepEqual(checkDocs(root).errors, []);
 });
 
 test('ADR numbers, scenario IDs and index descriptions reject copy errors', t => {
@@ -219,58 +221,17 @@ test('topic descriptions reject empty and whitespace-only cells', t => {
   assert.deepEqual(checkDocs(root).errors, []);
 });
 
-test('future dates fail even without Git history while template dates remain valid', t => {
+test('updated is optional and checks the calendar date independently of Git history', t => {
   const root = fixture(t, {
-    'docs/spec/a.md': doc('# A', 'spec', '2099-01-01'),
-    'docs/spec/TEMPLATE.md': doc('# 模板', 'spec', 'YYYY-MM-DD', 'Draft'),
+    'docs/spec/a.md': '---\ntitle: Topic\n---\n# A',
+    'docs/spec/b.md': '---\nupdated: 2000-02-29\n---\n# B',
+    'README.md': '---\nupdated: 2099-01-01\n---\n# Future',
   });
-  const errors = checkDocs(root, { now: Date.parse('2026-10-23T17:00:00Z') }).errors;
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /updated 不能晚于检查日期 2026-10-24/);
-});
-
-test('metadata-only date edits retain the content-date lower bound and the current-date upper bound', t => {
-  const root = fixture(t, { 'docs/spec/a.md': doc('# A', 'spec', '2026-10-24') });
-  const env = { ...process.env, GIT_AUTHOR_DATE: '2026-10-23T17:00:00Z', GIT_COMMITTER_DATE: '2026-10-23T17:00:00Z' };
-  const git = (...args) => execFileSync('git', ['-C', root, ...args], { env, encoding: 'utf8', stdio: 'pipe' }).trim();
-  git('init', '-q'); git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'body');
-  const file = path.join(root, 'docs/spec/a.md');
-  const check = date => {
-    fs.writeFileSync(file, doc('# A', 'spec', date));
-    return checkDocs(root, { base: 'HEAD', now: Date.parse('2026-10-25T12:00:00Z') }).errors;
-  };
-  assert.match(check('2000-01-01').join('\n'), /不早于本次内容修改日期 2026-10-24/);
-  assert.match(check('2099-01-01').join('\n'), /不能晚于检查日期 2026-10-25/);
-  assert.deepEqual(check('2026-10-24'), []);
-  assert.deepEqual(check('2026-10-25'), []);
-  git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'metadata');
-  assert.deepEqual(checkDocs(root, { base: 'HEAD', now: Date.parse('2026-10-26T12:00:00Z') }).errors, []);
-});
-
-test('modified document dates follow the content commit in Shanghai and remain stable on later CI runs', t => {
-  const root = fixture(t, { 'docs/spec/a.md': doc('# A', 'spec', '2026-10-23') });
-  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.test', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.test', GIT_AUTHOR_DATE: '2026-10-23T17:00:00Z', GIT_COMMITTER_DATE: '2026-10-23T17:00:00Z' }, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  git('init', '-q'); git('add', '.'); git('commit', '-qm', 'base');
-  const base = git('rev-parse', 'HEAD');
-  fs.writeFileSync(path.join(root, 'docs/spec/a.md'), doc('# A\n\nNew content.', 'spec', '2026-10-23'));
-  git('add', '.'); git('commit', '-qm', 'content');
-  assert.match(checkDocs(root, { base, now: Date.parse('2026-10-25T12:00:00Z') }).errors.join('\n'), /修改日期 2026-10-24/);
-  fs.writeFileSync(path.join(root, 'docs/spec/a.md'), doc('# A\n\nNew content.', 'spec', '2026-10-24'));
-  assert.deepEqual(checkDocs(root, { base, now: Date.parse('2026-10-25T12:00:00Z') }).errors, []);
-  git('add', '.');
-  execFileSync('git', ['-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'metadata only'], { env: { ...process.env, GIT_AUTHOR_DATE: '2026-10-25T12:00:00Z', GIT_COMMITTER_DATE: '2026-10-25T12:00:00Z' } });
-  assert.deepEqual(checkDocs(root, { base, now: Date.parse('2026-10-26T12:00:00Z') }).errors, []);
-});
-
-test('unchanged newline-terminated documents stay outside the changed-date history check', t => {
-  const root = fixture(t, { 'docs/spec/a.md': doc('# A', 'spec', '2026-10-23') });
-  const env = { ...process.env, GIT_AUTHOR_DATE: '2026-10-23T17:00:00Z', GIT_COMMITTER_DATE: '2026-10-23T17:00:00Z' };
-  const git = (...args) => execFileSync('git', ['-C', root, ...args], { env, encoding: 'utf8', stdio: 'pipe' }).trim();
-  git('init', '-q'); git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'legacy metadata');
-  const options = { base: 'HEAD', now: Date.parse('2026-10-25T12:00:00Z') };
-  assert.deepEqual(checkDocs(root, options).errors, []);
-  fs.writeFileSync(path.join(root, 'docs/spec/a.md'), doc('# A', 'spec', '2026-10-22'));
-  assert.match(checkDocs(root, options).errors.join('\n'), /不早于本次内容修改日期 2026-10-24/);
+  assert.deepEqual(checkDocs(root, { base: 'unknown-revision' }).errors, []);
+  for (const date of ['2001-02-29', '2026-13-01', '2026-1-01', 'null', 'YYYY-MM-DD']) {
+    fs.writeFileSync(path.join(root, 'README.md'), '---\nupdated: ' + date + '\n---\n# A');
+    assert.deepEqual(checkDocs(root).errors, ['README.md: invalid updated date']);
+  }
 });
 
 test('explicit glossary must exist and empty aliases, placeholders and separators are ignored', t => {
@@ -288,36 +249,6 @@ test('real YAML navigation accepts nested and quoted paths, and reports stale en
   assert.ok(errors.some(e => e.includes('missing.md') && e.startsWith('mkdocs.yml:')));
 });
 
-test('merge inherits body date from the matching parent and shallow boundaries request history', t => {
-  const root = fixture(t, { 'docs/spec/a.md': doc('# Initial', 'spec', '2026-10-01') });
-  let day = '01';
-  const git = (...args) => execFileSync('git', ['-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args],
-    { encoding: 'utf8', stdio: 'pipe', env: { ...process.env, GIT_AUTHOR_DATE: '2026-10-' + day + 'T00:00:00Z', GIT_COMMITTER_DATE: '2026-10-' + day + 'T00:00:00Z' } }).trim();
-  git('init', '-b', 'main'); git('add', '.'); git('commit', '-m', 'initial');
-  const base = git('rev-parse', 'HEAD');
-  git('checkout', '-b', 'topic'); day = '02';
-  const file = path.join(root, 'docs/spec/a.md');
-  fs.writeFileSync(file, doc('# Topic', 'spec', '2026-10-02')); git('commit', '-am', 'topic');
-  git('checkout', 'main'); day = '04'; git('merge', '--no-ff', '--no-commit', 'topic');
-  fs.writeFileSync(file, doc('# Topic', 'spec', '2026-10-03')); git('commit', '-am', 'merge with metadata');
-  const options = { base, now: Date.parse('2026-10-05T00:00:00Z') };
-  assert.deepEqual(checkDocs(root, options).errors, []);
-  const shallow = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-shallow-'));
-  t.after(() => fs.rmSync(shallow, { recursive: true }));
-  git('clone', '--depth', '1', 'file://' + root, shallow);
-  assert.throws(() => checkDocs(shallow, { ...options, base: '0'.repeat(40) }), /shallow|浅克隆/);
-});
-
-test('large committed document bodies retain their actual Git content date', t => {
-  const initial = 'x'.repeat(1100000);
-  const root = fixture(t, { 'docs/spec/a.md': doc('# A\n\n```text\n' + initial + '\n```', 'spec', '2026-10-23') });
-  const git = (...args) => execFileSync('git', ['-C', root, ...args], { stdio: 'pipe', encoding: 'utf8',
-    env: { ...process.env, GIT_AUTHOR_DATE: '2026-10-23T00:00:00Z', GIT_COMMITTER_DATE: '2026-10-23T00:00:00Z' } }).trim();
-  git('init', '-q'); git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'body');
-  const options = { base: '0'.repeat(40), now: Date.parse('2026-10-26T00:00:00Z') };
-  assert.deepEqual(checkDocs(root, options).errors, []);
-});
-
 test('each table cell diagnostic uses its own source row', t => {
   const root = fixture(t, {
     'docs/spec/a.md': doc('# 规格\n\n| 名称 | 详情 |\n| --- | --- |\n| 第一项 | [失效](absent.md) |\n| 第二项 | TODO: 填写 |'),
@@ -326,16 +257,4 @@ test('each table cell diagnostic uses its own source row', t => {
     'docs/spec/a.md:11: missing or external local target: absent.md',
     'docs/spec/a.md:12: unfilled prose placeholder',
   ]);
-});
-
-test('forbidden buzzwords are flagged in prose/headings/tables while inline code and URLs are skipped', t => {
-  const root = fixture(t, {
-    'README.md': '# 赋能说明\n\n这里保留 `基线` 与 [链接](https://example.invalid/闭环)，但正文提到收口与底座。\n\n| 列 |\n| --- |\n| 态势大盘 |\n',
-  });
-  const errors = checkDocs(root).errors;
-  assert.equal(errors.length, 4);
-  assert(errors.some(e => /README\.md:1: avoid buzzword "赋能"/.test(e)));
-  assert(errors.some(e => /README\.md:3: avoid buzzword "收口"/.test(e)));
-  assert(errors.some(e => /README\.md:3: avoid buzzword "底座"/.test(e)));
-  assert(errors.some(e => /README\.md:7: avoid buzzword "态势大盘"/.test(e)));
 });

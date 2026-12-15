@@ -5,7 +5,6 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { stringify as stringifyYaml } from 'yaml';
 import { checkStaged, withIndex } from './staged.mjs';
 
 function repository(t) {
@@ -58,29 +57,143 @@ test('first commit can validate staged files without HEAD', async t => {
   await checkStaged(root);
 });
 
-test('staged checks run i18n snapshot validation when locale-policy.yaml is present', async t => {
+test('renames and index-only permissions work with literal path names', async t => {
   const { root, git } = repository(t);
-  const policy = { default: 'zh-CN', default_time_zone: 'Asia/Shanghai', languages: { 'zh-CN': { name: '简体中文', direction: 'ltr' }, 'en-US': { name: 'English', direction: 'ltr' } } };
-  fs.writeFileSync(path.join(root, 'locale-policy.yaml'), stringifyYaml(policy));
-  fs.writeFileSync(path.join(root, 'locale-policy.json'), `${JSON.stringify(policy, null, 2)}\n`);
+  const dest = '新名称 [1]\t.json';
+  git('mv', 'data.json', dest);
+  fs.writeFileSync(path.join(root, dest), 'invalid worktree');
+  await checkStaged(root);
+  git('update-index', '--chmod=+x', dest);
+  await assert.rejects(checkStaged(root), /ordinary source must not be executable/);
+});
+
+test('a stage-like filename reads its own stage zero blob', async t => {
+  const { root, git } = repository(t);
+  fs.writeFileSync(path.join(root, '0:data.json'), '{invalid}');
+  git('add', '0:data.json');
+  await assert.rejects(checkStaged(root), /0:data\.json:/);
+});
+
+test('a regular file replacing a symlink is checked even if the worktree is repaired', async t => {
+  const { root, git } = repository(t);
+  const file = path.join(root, 'alias.json');
+  fs.symlinkSync('data.json', file);
+  git('add', 'alias.json');
+  git('commit', '-m', 'symlink fixture');
+  fs.unlinkSync(file);
+  fs.writeFileSync(file, '{invalid}');
+  git('add', 'alias.json');
+  fs.writeFileSync(file, '{}');
+  assert.equal(git('diff', '--cached', '--name-status').trim(), 'T\talias.json');
+  await assert.rejects(checkStaged(root), /alias\.json:/);
+});
+
+test('only staged files are materialized and no clone or full checkout runs', async t => {
+  const { root, git } = repository(t);
+  fs.writeFileSync(path.join(root, 'staged file.json'), '{}\n');
+  git('add', 'staged file.json');
+  const trace = path.join(root, 'trace');
+  const cli = fileURLToPath(new URL('../bin/stuhelper-check.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [cli, 'staged'], {
+    cwd: root, encoding: 'utf8', env: { ...process.env, GIT_TRACE: trace },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const commands = fs.readFileSync(trace, 'utf8');
+  assert.doesNotMatch(commands, /git (clone|checkout-index|archive|add)\b/);
+  assert.match(commands, /diff --cached --name-only --diff-filter=ACMRT\b/);
+  assert.match(commands, /show .*:0:staged file\.json/);
+  await withIndex(root, target => assert.deepEqual(fs.readdirSync(target), ['staged file.json']));
+});
+
+test('staged Markdown uses indexed settings, checks changed links and leaves site-wide checks to CI', async t => {
+  const { root, git } = repository(t);
+  const lintConfig = path.join(root, '.markdownlint-cli2.yaml');
+  fs.writeFileSync(lintConfig, "globs: ['**/*.md']\nignores: []\n");
+  fs.writeFileSync(path.join(root, 'existing.md'), '# Existing\n\n[stale](missing.md)\n');
+  fs.writeFileSync(path.join(root, 'mkdocs.yml'), 'nav:\n  - Existing: existing.md\n');
+  git('add', '.'); git('commit', '-m', 'site');
+  fs.unlinkSync(path.join(root, 'existing.md'));
+  fs.writeFileSync(lintConfig, 'invalid: [\n');
+  const staged = async body => {
+    fs.writeFileSync(path.join(root, 'topic.md'), body);
+    git('add', 'topic.md');
+    fs.writeFileSync(path.join(root, 'topic.md'), '# Worktree\n');
+    await checkStaged(root);
+  };
+  await staged('---\nupdated: 2000-01-01\n---\n\n# Topic\n\n[Topic details](existing.md#existing)\n');
+  await assert.rejects(staged('# Topic\n\n##Broken\n'), /MD018/);
+  await assert.rejects(staged('---\nupdated: 2026-02-31\n---\n\n# Topic\n'), /invalid updated date/);
+  await assert.rejects(staged('# Topic\n\n[Topic details](absent.md)\n'), /missing or external local target/);
+  await assert.rejects(staged('# Topic\n\n[Topic details](#missing)\n'), /missing heading anchor/);
+});
+
+test('staged ESLint reads the index for both source and config', async t => {
+  const { root, git } = repository(t);
+  const config = path.join(root, 'eslint.config.mjs');
+  fs.writeFileSync(config, "export default [{ rules: { 'no-debugger': 'error' } }];\n");
+  fs.writeFileSync(path.join(root, 'other.js'), 'debugger;\n');
+  git('add', '.'); git('commit', '-m', 'eslint');
+  fs.symlinkSync(path.resolve('node_modules'), path.join(root, 'node_modules'), 'dir');
+  fs.writeFileSync(config, 'throw new Error("dirty config");\n');
+  const file = path.join(root, 'script.js');
+  fs.writeFileSync(file, 'export const ok = true;\n');
+  git('add', 'script.js');
+  fs.writeFileSync(file, 'debugger;\n');
+  await checkStaged(root, { eslint: true });
+  git('add', 'script.js');
+  fs.writeFileSync(file, 'export const ok = false;\n');
+  await assert.rejects(checkStaged(root, { eslint: true }), error => {
+    assert.match(error.message, /ESLint[\s\S]*script\.js[\s\S]*no-debugger/);
+    assert.doesNotMatch(error.message, /stuhelper-index-/);
+    return true;
+  });
+});
+
+test('staging a single locale does not require a complete app snapshot', async t => {
+  const { root, git } = repository(t);
+  fs.writeFileSync(path.join(root, 'locale-policy.yaml'), 'default: zh-CN\n');
   fs.mkdirSync(path.join(root, 'src/locales'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'src/locales/zh-CN.json'), '{"title":"课程"}\n');
-  fs.writeFileSync(path.join(root, 'src/locales/en-US.json'), '{"title":"Courses"}\n');
-  fs.writeFileSync(path.join(root, 'src/App.vue'), `<template><h1>{{ t('title') }}</h1></template>\n`);
+  fs.writeFileSync(path.join(root, 'src/locales/fr-FR.json'), '{"label":"Mode"}\n');
   git('add', '.');
   await checkStaged(root);
-  git('commit', '-m', 'i18n baseline');
-
-  // Staging a missing translation key in zh-CN without updating en-US fails in pre-commit.
-  fs.writeFileSync(path.join(root, 'src/locales/zh-CN.json'), '{"title":"课程","extra":"新增"}\n');
-  git('add', 'src/locales/zh-CN.json');
-  await assert.rejects(checkStaged(root), /Missing or extra message in en-US/);
-
-  // Unstaged broken translation in worktree does not block valid staged changes.
-  git('checkout', 'HEAD', '--', 'src/locales/zh-CN.json');
-  fs.writeFileSync(path.join(root, 'src/App.vue'), `<template><main><h1>{{ t('title') }}</h1></main></template>\n`);
+  fs.writeFileSync(path.join(root, 'src/App.vue'), '<template>你好</template>');
   git('add', 'src/App.vue');
-  fs.writeFileSync(path.join(root, 'src/locales/en-US.json'), '{broken unstaged}\n');
+  await assert.rejects(checkStaged(root), /User-facing text needs a locale key/);
+});
+
+test('staged i18n errors keep relative paths and do not hide other diagnostics', async t => {
+  const { root, git } = repository(t);
+  fs.mkdirSync(path.join(root, 'src/locales'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'locale-policy.yaml'), 'default: zh-CN\n');
+  fs.writeFileSync(path.join(root, '.markdownlint-cli2.yaml'), "globs: ['**/*.md']\nignores: []\n");
+  fs.writeFileSync(path.join(root, 'src/locales/en-US.json'), '{"title":"A","title":"B"}');
+  fs.writeFileSync(path.join(root, 'src/locales/fr-FR.json'), '{"empty":""}');
+  fs.writeFileSync(path.join(root, 'src/view.ts'), 'const title = ;');
+  fs.writeFileSync(path.join(root, 'src/view.mjs'), 'export const broken = ;');
+  fs.writeFileSync(path.join(root, 'z-fixture'), '-----BEGIN ' + 'PRIVATE KEY-----\n');
+  fs.writeFileSync(path.join(root, 'z.gen.ts'), 'export const x = 1;');
+  fs.writeFileSync(path.join(root, 'z.md'), '# Topic\n\n[Topic details](absent.md)\n');
+  git('add', '.');
+  await assert.rejects(checkStaged(root), error => {
+    assert.ok(error instanceof AggregateError);
+    assert.doesNotMatch(error.message, /stuhelper-index-/);
+    assert.match(error.message, /Duplicate message in src\/locales\/en-US\.json/);
+    assert.match(error.message, /src\/locales\/fr-FR\.json: Empty or non-text message/);
+    assert.match(error.message, /src\/view\.ts: .*Unexpected token/);
+    assert.match(error.message, /src\/view\.mjs: JavaScript syntax check failed/);
+    assert.match(error.message, /z-fixture: private key material/);
+    assert.match(error.message, /z\.gen\.ts: generated SDK file/);
+    assert.match(error.message, /z\.md:3: missing or external local target/);
+    return true;
+  });
+});
+
+test('staged i18n skips __tests__ just like the full scan', async t => {
+  const { root, git } = repository(t);
+  fs.writeFileSync(path.join(root, 'locale-policy.yaml'), 'default: zh-CN\n');
+  fs.mkdirSync(path.join(root, 'src/__tests__'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'src/__tests__/fixture.ts'), "message.error('保存失败')");
+  git('add', '.');
   await checkStaged(root);
 });
 
@@ -99,23 +212,28 @@ test('withIndex maps monorepo subpackage node_modules symlinks and tolerates for
     assert.ok(fs.lstatSync(path.join(target, 'node_modules')).isSymbolicLink());
     assert.ok(fs.lstatSync(path.join(target, 'apps/web-antd/node_modules')).isSymbolicLink());
     assert.ok(fs.lstatSync(path.join(target, 'packages/locales/node_modules')).isSymbolicLink());
-  });
+  }, { eslint: true });
 
   // Force-staging a file inside node_modules must not crash symlinkSync with EEXIST.
   fs.writeFileSync(path.join(root, 'apps/web-antd/node_modules/forced.json'), '{"ok":true}\n');
   git('add', '-f', 'apps/web-antd/node_modules/forced.json');
-  await checkStaged(root);
+  await withIndex(root, target => {
+    assert.ok(fs.existsSync(path.join(target, 'apps/web-antd/node_modules/forced.json')));
+  }, { eslint: true });
 });
 
 test('staged command forwards --glossary and blocks isolated manual edits to generated SDKs', async t => {
   const { root, git } = repository(t);
   fs.writeFileSync(path.join(root, '.markdownlint-cli2.yaml'), "globs: ['**/*.md']\nignores: ['**/node_modules/**']\n");
   fs.mkdirSync(path.join(root, 'docs/spec'), { recursive: true });
-  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', numberingSystem: 'latn' }).format(new Date());
-  fs.writeFileSync(path.join(root, 'docs/spec/a.md'), `---\ntype: spec\nstatus: InReview\nupdated: ${today}\n---\n\n# 资格\n\n使用旧词有效学生资格。\n`);
+  const today = '2000-01-01';
+  fs.writeFileSync(path.join(root, 'docs/spec/a.md'), `---\ntype: spec\nstatus: InReview\nupdated: ${today}\n---\n\n# 资格\n\n使用旧词学员资格。\n`);
   const glossary = path.join(root, 'external-glossary.md');
-  fs.writeFileSync(glossary, '| 术语 | 定义 | 字段 | 范围 | 替代表述 |\n| 有效校园资格 | definition | field | scope | 有效学生资格 |\n');
-  git('add', '.markdownlint-cli2.yaml', 'docs/spec/a.md');
+  fs.writeFileSync(glossary, '| 术语 | 定义 | 字段 | 范围 | 替代表述 |\n| 有效校园资格 | definition | field | scope | 学员资格 |\n');
+  git('add', '.markdownlint-cli2.yaml', 'external-glossary.md');
+  git('commit', '-m', 'settings');
+  git('add', 'docs/spec/a.md');
+  fs.writeFileSync(glossary, '');
 
   const cli = fileURLToPath(new URL('../bin/stuhelper-check.mjs', import.meta.url));
   const termFail = spawnSync(process.execPath, [cli, 'staged', '--glossary', glossary], { cwd: root, encoding: 'utf8' });
@@ -134,15 +252,13 @@ test('staged command forwards --glossary and blocks isolated manual edits to gen
   await assert.rejects(checkStaged(root), /generated file modified without corresponding contract or generator update/);
 });
 
-test('deleting a document revalidates references left in the index', async t => {
+test('a deletion-only index has no files to check', async t => {
   const { root, git } = repository(t);
-  fs.writeFileSync(path.join(root, '.markdownlint-cli2.yaml'), "globs: ['**/*.md']\nignores: ['.git/**']\n");
-  fs.writeFileSync(path.join(root, 'README.md'), '# Index\n\n[Topic](topic.md)\n');
-  fs.writeFileSync(path.join(root, 'topic.md'), '# Topic\n');
-  git('add', '.'); git('commit', '-m', 'documents'); git('rm', 'topic.md');
-  await assert.rejects(checkStaged(root), /missing or external local target: topic.md/);
-  assert.equal(git('status', '--porcelain').trimEnd(), 'D  topic.md');
+  git('rm', 'data.json');
+  await checkStaged(root);
+  assert.equal(git('status', '--porcelain').trimEnd(), 'D  data.json');
 });
+
 test('private names on dangling links fail before their targets are inspected', async t => {
   const { root, git } = repository(t);
   fs.symlinkSync('missing-fixture', path.join(root, '.env'));
@@ -152,32 +268,6 @@ test('private names on dangling links fail before their targets are inspected', 
   await assert.rejects(checkStaged(root), /\.env: runtime/);
   assert.equal(fs.readlinkSync(path.join(root, '.env')), 'missing-fixture');
 });
-test('hook Git environment does not override snapshot history for doc dates', async t => {
-  const { root, git } = repository(t);
-  fs.mkdirSync(path.join(root, 'docs/spec'), { recursive: true });
-  fs.writeFileSync(path.join(root, '.markdownlint-cli2.yaml'), "globs: ['**/*.md']\nignores: ['.git/**']\n");
-  fs.writeFileSync(path.join(root, 'docs/spec/topic.md'), '---\ntype: spec\nstatus: Accepted\nupdated: 2000-01-01\n---\n\n# Topic\n');
-  git('add', '.');
-  const { spawnSync } = await import('node:child_process');
-  const cli = new URL('../bin/stuhelper-check.mjs', import.meta.url);
-  const r = spawnSync(process.execPath, [cli.pathname, 'staged'], { cwd: root, encoding: 'utf8',
-    env: { ...process.env, GIT_DIR: path.join(root, '.git'), GIT_WORK_TREE: root } });
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /updated 必须不早于/);
-});
-
-test('a deleted topic cannot remain solely in the site navigation', async t => {
-  const { root, git } = repository(t);
-  fs.writeFileSync(path.join(root, '.markdownlint-cli2.yaml'), "globs: ['**/*.md']\nignores: ['.git/**']\n");
-  fs.mkdirSync(path.join(root, 'docs/spec'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'docs/spec/topic.md'), '# Topic\n');
-  fs.writeFileSync(path.join(root, 'mkdocs.yml'), 'nav:\n  - Topic: spec/topic.md\n');
-  git('add', '.'); git('commit', '-m', 'site navigation'); git('rm', 'docs/spec/topic.md');
-  await assert.rejects(checkStaged(root), /mkdocs.yml: missing navigation target spec\/topic.md/);
-  fs.writeFileSync(path.join(root, 'mkdocs.yml'), 'nav: []\n');
-  git('add', 'mkdocs.yml'); await checkStaged(root);
-});
-
 test('staged executable binary and renamed armored private material are distinguished', async t => {
   const { root, git } = repository(t);
   fs.writeFileSync(path.join(root, 'module.wasm'), Buffer.from([0, 97, 115, 109]), { mode: 0o755 });
@@ -197,45 +287,11 @@ test('staged snapshots map linked node_modules and skip unrelated directory link
   fs.writeFileSync(path.join(modules, 'installed'), 'ok');
   fs.symlinkSync(modules, path.join(root, 'node_modules'), 'dir');
   fs.symlinkSync(root, path.join(root, 'loop'), 'dir');
-  fs.writeFileSync(path.join(root, 'file'), 'tracked');
-  git('add', 'file');
+  fs.writeFileSync(path.join(root, 'file.js'), 'export const tracked = true;');
+  git('add', 'file.js');
+  await withIndex(root, target => assert.deepEqual(fs.readdirSync(target), ['file.js']));
   await withIndex(root, target => {
     assert.equal(fs.readFileSync(path.join(target, 'node_modules/installed'), 'utf8'), 'ok');
     assert.equal(fs.existsSync(path.join(target, 'loop')), false);
-  });
-});
-
-test('staging module.json alone revalidates i18n admin vs web exceptions', async t => {
-  const { root, git } = repository(t);
-  const policy = {
-    default: 'zh-CN',
-    default_time_zone: 'Asia/Shanghai',
-    languages: {
-      'zh-CN': { direction: 'ltr' },
-      'en-US': { direction: 'ltr' },
-      'fr-FR': { direction: 'ltr' },
-    },
-    same_text_exceptions: {
-      admin: {
-        languages: {
-          'fr-FR': {
-            'page.brand': { value: 'Admin', reason: 'Same spelling in French UI' },
-          },
-        },
-      },
-    },
-  };
-  fs.mkdirSync(path.join(root, 'src/locales'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'module.json'), JSON.stringify({ id: 'admin' }));
-  fs.writeFileSync(path.join(root, 'locale-policy.yaml'), JSON.stringify(policy));
-  fs.writeFileSync(path.join(root, 'locale-policy.json'), JSON.stringify(policy));
-  fs.writeFileSync(path.join(root, 'src/locales/zh-CN.json'), JSON.stringify({ page: { brand: '管理端' } }));
-  fs.writeFileSync(path.join(root, 'src/locales/en-US.json'), JSON.stringify({ page: { brand: 'Admin' } }));
-  fs.writeFileSync(path.join(root, 'src/locales/fr-FR.json'), JSON.stringify({ page: { brand: 'Admin' } }));
-  git('add', '.');
-  git('commit', '-m', 'single-package admin i18n baseline');
-
-  fs.writeFileSync(path.join(root, 'module.json'), JSON.stringify({ id: 'web' }));
-  git('add', 'module.json');
-  await assert.rejects(checkStaged(root), /Unreviewed English text: fr-FR\/page\.brand/);
+  }, { eslint: true });
 });

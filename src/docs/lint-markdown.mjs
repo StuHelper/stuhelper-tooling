@@ -6,10 +6,10 @@ import { parse as parseYaml } from 'yaml';
 import picomatch from 'picomatch';
 import { filesIn } from './check-docs.mjs';
 
-export async function lintMarkdown(root) {
+export async function lintMarkdown(root, candidates) {
   const settings = parseYaml(fs.readFileSync(path.join(root, '.markdownlint-cli2.yaml'), 'utf8'));
   const errors = [];
-  for (const file of filesIn(root)) {
+  for (const file of filesIn(root, candidates)) {
     const relative = path.relative(root, file).split(path.sep).join('/');
     let config = { ...settings.config };
     for (const override of settings.overrides ?? []) {

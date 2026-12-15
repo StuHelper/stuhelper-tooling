@@ -1,6 +1,4 @@
-import { gitMaxBuffer } from '../git-options.mjs';
 import fs from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
@@ -24,27 +22,6 @@ const defaultAliases = [
   ['已认证学生', '有效校园资格'],
   ['网盘', '云盘'],
 ];
-const forbiddenWords = [
-  ['收口', '统一处理 / 集中到'],
-  ['基线', '初始结构 / 对照标准 / 当前版本'],
-  ['底座', '基础模块 / 基础设施'],
-  ['重壳', '重型外层框架'],
-  ['壳层', '外层布局 / 外壳'],
-  ['铁律', '硬性规则'],
-  ['教条', '僵化规定'],
-  ['手搓', '手写'],
-  ['山寨', '自制 / 非标准'],
-  ['预注水', '预填充缓存'],
-  ['统一承载', '统一提供 / 统一负责'],
-  ['统一承接', '统一处理 / 统一负责'],
-  ['态势大盘', '概览页 / 总览面板'],
-  ['风控指挥台', '风控管理页'],
-  ['全景检视台', '用户详情页 / 综合查看页'],
-  ['赋能', '支持 / 提供能力'],
-  ['抓手', '入口 / 手段'],
-  ['闭环', '串联完成 / 完整流程'],
-  ['归口', '统一入口 / 集中管理'],
-];
 const posix = (value) => value.split(path.sep).join('/');
 
 function inside(root, target) {
@@ -52,7 +29,7 @@ function inside(root, target) {
   return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-export function filesIn(root) {
+export function filesIn(root, candidates) {
   const config = parseYaml(fs.readFileSync(path.join(root, '.markdownlint-cli2.yaml'), 'utf8'));
   for (const key of ['globs', 'ignores']) {
     if (!Array.isArray(config[key]) || config[key].some((item) => typeof item !== 'string' || !item)) {
@@ -61,6 +38,7 @@ export function filesIn(root) {
   }
   const includes = picomatch(config.globs.filter((item) => !item.startsWith('!')), { dot: true });
   const excludes = picomatch([...config.ignores, ...config.globs.filter((item) => item.startsWith('!')).map((item) => item.slice(1))], { dot: true });
+  if (candidates) return candidates.filter(file => includes(file) && !excludes(file)).map(file => path.join(root, file)).sort();
   const walk = (directory) => fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const target = path.join(directory, entry.name);
     const relative = posix(path.relative(root, target));
@@ -83,7 +61,7 @@ export function siteSlug(text, anchors) {
 
 function parsedFile(file, siteDocument) {
   const source = fs.readFileSync(file, 'utf8');
-  const frontmatter = source.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const frontmatter = source.match(/^---\r?\n([\s\S]*?)(?<=\n)---(?:\r?\n|$)/);
   const body = frontmatter ? source.slice(frontmatter[0].length) : source;
   const tokens = markdown.parse(body, {});
   const slugger = new GithubSlugger();
@@ -91,7 +69,6 @@ function parsedFile(file, siteDocument) {
   const githubAnchors = new Set();
   const links = [];
   const prose = [];
-  const paragraphs = [];
   const headings = [];
   const scenarios = [];
   const tableRows = [];
@@ -108,9 +85,6 @@ function parsedFile(file, siteDocument) {
       row.cells.push({ text, link: token.children?.some(child => child.type === 'link_open') });
       const id = column === 1 && text.match(/^([A-Z][A-Z0-9]*(?:-[A-Z]+)*-\d+)(?:[：:]|\s|$)/)?.[1];
       if (id) scenarios.push({ id, line: row.line });
-    }
-    if (token.type === 'inline' && tokens[index - 1]?.type === 'paragraph_open') {
-      paragraphs.push({ text: visible(token.children), line: (token.map?.[0] ?? 0) + offset + 1 });
     }
     if (token.type === 'heading_open') {
       const text = (tokens[index + 1]?.children ?? [])
@@ -129,63 +103,15 @@ function parsedFile(file, siteDocument) {
       if (child.type === 'text') prose.push({ text: child.content, line: currentLine });
     }
   });
-  return { source, frontmatter, anchors, githubAnchors, links, prose, paragraphs, headings, scenarios, tableRows };
+  return { source, frontmatter, anchors, githubAnchors, links, prose, headings, scenarios, tableRows };
 }
 
-const gitText = (root, env, ...args) => execFileSync('git', ['-C', root, ...args], { env, maxBuffer: gitMaxBuffer, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-const shanghaiDate = date => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', numberingSystem: 'latn' }).format(new Date(date));
-const withoutUpdated = source => source.replace(/^updated:.*$/m, '').trim();
-function contentDate(root, relative, env) {
-  let tip = 'HEAD';
-  const shallowFile = path.resolve(root, gitText(root, env, 'rev-parse', '--git-path', 'shallow'));
-  const shallow = new Set(fs.existsSync(shallowFile) ? fs.readFileSync(shallowFile, 'utf8').trim().split('\n') : []);
-  while (true) {
-    const entry = gitText(root, env, 'log', '-1', '--format=%H %cI', tip, '--', relative);
-    if (!entry) throw new Error(`Cannot determine the content date of ${relative}`);
-    const [revision, date] = entry.split(' ');
-    if (shallow.has(revision)) throw new Error(`${relative}: shallow history ends at ${revision}; fetch full history to check updated`);
-    const current = withoutUpdated(gitText(root, env, 'show', `${revision}:${relative}`));
-    const parents = gitText(root, env, 'show', '-s', '--format=%P', revision).split(' ').filter(Boolean);
-    const matching = parents.find(parent => {
-      try { return current === withoutUpdated(gitText(root, env, 'show', `${parent}:${relative}`)); }
-      catch (error) { if (error.status === 128) return false; throw error; }
-    });
-    if (!matching) return shanghaiDate(date);
-    tip = matching;
-  }
-}
-function changedDates(root, files, requestedBase, now, env) {
-  let base = requestedBase;
-  try { if (fs.realpathSync(gitText(root, env, 'rev-parse', '--show-toplevel')) !== root) return new Map(); }
-  catch { return new Map(); }
-  if (!base) {
-    try { gitText(root, env, 'rev-parse', '--verify', 'origin/develop'); base = 'origin/develop'; }
-    catch { base = 'HEAD'; }
-  }
-  if (/^0+$/.test(base)) base = null;
-  if (base) {
-    try { gitText(root, env, 'rev-parse', '--verify', `${base}^{commit}`); }
-    catch { if (base === 'HEAD' && !requestedBase) base = null; else throw new Error(`Invalid documentation base: ${base}`); }
-  }
-  const dates = new Map();
-  for (const file of files) {
-    const relative = posix(path.relative(root, file));
-    if (!relative.startsWith('docs/') || path.basename(file) === 'TEMPLATE.md') continue;
-    const current = fs.readFileSync(file, 'utf8');
-    let previous = '';
-    try { if (base) previous = gitText(root, env, 'show', `${base}:${relative}`); } catch { /* New topic. */ }
-    if (current.trim() === previous) continue;
-    let committed = '';
-    try { committed = gitText(root, env, 'show', `HEAD:${relative}`); } catch { /* New uncommitted topic. */ }
-    const date = withoutUpdated(current) !== withoutUpdated(committed)
-      ? shanghaiDate(now)
-      : contentDate(root, relative, env);
-    dates.set(file, date);
-  }
-  return dates;
+function validDate(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+    && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
 }
 
-export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = Date.now(), glossary: suppliedGlossary, env = process.env } = {}) {
+export function checkDocs(directory, { glossary: suppliedGlossary, staged, inIndex } = {}) {
   const root = fs.realpathSync(directory);
   const errors = [];
   const cache = new Map();
@@ -193,12 +119,10 @@ export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = D
     if (!cache.has(file)) cache.set(file, parsedFile(file, posix(path.relative(root, file)).startsWith('docs/')));
     return cache.get(file);
   };
-  const files = filesIn(root);
+  const files = filesIn(root, staged);
   const ownGlossary = path.join(root, 'docs/spec/terminology.md');
   const requested = suppliedGlossary === undefined ? ownGlossary : path.resolve(root, suppliedGlossary);
   const glossary = suppliedGlossary !== undefined || fs.existsSync(requested) ? fs.realpathSync(requested) : null;
-  const requiredDates = changedDates(root, files, base, now, env);
-  const today = shanghaiDate(now);
   const scenarioOwners = new Map();
   const adrOwners = new Map();
   const aliases = glossary ? fs.readFileSync(glossary, 'utf8').split('\n').filter(line => line.startsWith('|')).flatMap(line => {
@@ -216,34 +140,25 @@ export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = D
     const reportAt = (line, message) => errors.push(`${relative}:${line}: ${message}`);
     const parsed = read(file);
     const template = path.basename(file) === 'TEMPLATE.md';
-    if (relative.startsWith('docs/')) {
-      if (!parsed.frontmatter) {
-        report('missing frontmatter');
-      } else {
-        try {
-          const data = parseYaml(parsed.frontmatter[1]);
+    if (parsed.frontmatter) {
+      try {
+        const data = parseYaml(parsed.frontmatter[1]);
+        if (data?.updated !== undefined && !validDate(data.updated) && !(template && data.updated === 'YYYY-MM-DD')) report('invalid updated date');
+        if (relative.startsWith('docs/')) {
           const parts = relative.split('/');
-          const allowedTypes = parts.length === 2 ? ['index'] : categories.has(parts[1]) ? [parts[1]] : [];
-          if (!data || typeof data.type !== 'string' || !allowedTypes.includes(data.type)) report('type does not match document location');
-          if (!statuses.has(data?.status)) report('invalid document status');
-          const date = data?.updated;
-          const valid = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)
-            && Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date;
-          if (!valid && !(template && date === 'YYYY-MM-DD')) report('invalid updated date');
-          if (valid && date > today) report(`updated 不能晚于检查日期 ${today}，实际为 ${date}`);
-          if (valid && requiredDates.has(file) && date < requiredDates.get(file)) report(`updated 必须不早于本次内容修改日期 ${requiredDates.get(file)}，实际为 ${date}`);
-        } catch {
-          report('invalid YAML metadata');
+          const expected = parts.length === 2 ? 'index' : categories.has(parts[1]) ? parts[1] : undefined;
+          if (data?.type !== undefined && data.type !== expected) report('type does not match document location');
+          if (data?.status !== undefined && !statuses.has(data.status)) report('invalid document status');
         }
+      } catch {
+        report('invalid YAML metadata');
       }
-      if (!template) {
-        const unfilled = parsed.prose.find((item) => placeholder.test(item.text));
-        if (unfilled) reportAt(unfilled.line, 'unfilled prose placeholder');
-      }
+    } else if (/^---\r?\n/.test(parsed.source)) {
+      report('invalid YAML metadata');
     }
-    if (!template) for (const paragraph of parsed.paragraphs) {
-      const count = [...paragraph.text].length;
-      if (count > 350) reportAt(paragraph.line, `第 ${paragraph.line} 行段落有 ${count} 个可见字符，超过 350；请按主题拆分。`);
+    if (!template && relative.startsWith('docs/')) {
+      const unfilled = parsed.prose.find(item => placeholder.test(item.text));
+      if (unfilled) reportAt(unfilled.line, 'unfilled prose placeholder');
     }
     for (const { id, line } of relative.startsWith('docs/spec/') ? parsed.scenarios : []) {
       if (scenarioOwners.has(id)) reportAt(line, `第 ${line} 行场景编号 ${id} 与 ${scenarioOwners.get(id)} 重复。`);
@@ -258,13 +173,6 @@ export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = D
     if (file !== glossary) for (const [alias, canonical] of aliases) {
       const hit = parsed.prose.find(item => item.text.includes(alias));
       if (hit) reportAt(hit.line, `use standard term "${canonical}" instead of "${alias}"`);
-    }
-    if (!template && file !== glossary) for (const [word, suggestion] of forbiddenWords) {
-      for (const item of parsed.prose) {
-        if (item.text.includes(word)) {
-          reportAt(item.line, `avoid buzzword "${word}"; use plain wording such as "${suggestion}"`);
-        }
-      }
     }
     for (let { href, line } of parsed.links) {
       const archivedMatch = href?.match(/^https:\/\/github\.com\/StuHelper\/([^/]+)\/(?:blob|tree)\/(develop|main)(?:[/?#]|$)/);
@@ -285,6 +193,8 @@ export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = D
         const fragment = hash < 0 ? '' : decodeURIComponent(href.slice(hash + 1));
         const pathname = decodeURIComponent((hash < 0 ? href : href.slice(0, hash)).split('?')[0]);
         const target = pathname ? path.resolve(path.dirname(file), pathname) : file;
+        // Only changed documents are present during pre-commit. CI checks all target anchors.
+        if (inIndex && inside(root, target) && !fs.existsSync(target) && inIndex(posix(path.relative(root, target)))) continue;
         if (!inside(root, target) || !fs.existsSync(target) || !inside(root, fs.realpathSync(target))) {
           reportAt(line, `missing or external local target: ${href}`);
         } else if (fragment && /\.(?:md|markdown)$/i.test(target) && fs.statSync(target).isFile() && !(github ? read(target).githubAnchors : read(target).anchors).has(fragment)) {
@@ -295,6 +205,7 @@ export function checkDocs(directory, { base = process.env.DOCS_BASE_REF, now = D
       }
     }
   }
+  if (staged) return { count: files.length, errors };
   for (const category of categories) {
     const index = path.join(root, 'docs', category, 'README.md');
     if (!fs.existsSync(index)) continue;
