@@ -25,6 +25,26 @@ test('checks Vue script blocks using their location in the full component', () =
   assert.deepEqual(findRawScriptText(source, { isVue: true }), [{ line: 3, value: 'Reload the page' }]);
 });
 
+test('Vue expressions ignore Chinese comments and report only literal text', () => {
+  const source = `<template>
+  <span :aria-label="/* 标签 */ t('label')">{{ /* 标题 */ t('title') }}</span>
+  <p>{{ '硬编码' }}</p>
+  <button :title="ok ? t('title') : '重试'">{{ \`你好\${name}\` }}</button>
+</template>`;
+  assert.deepEqual(findRawScriptText(source, { isVue: true }), [
+    { line: 3, value: '硬编码' },
+    { line: 4, value: '重试' },
+    { line: 4, value: '你好' },
+  ]);
+});
+
+test('static Vue text, attributes and WXML keep their direct Chinese checks', () => {
+  const view = '<view title="标题">正文</view>';
+  const expected = [{ line: 1, value: '标题' }, { line: 1, value: '正文' }];
+  assert.deepEqual(findRawScriptText('<template>' + view + '</template>', { isVue: true }), expected);
+  assert.deepEqual(findRawScriptText(view, { isWxml: true }), expected);
+});
+
 test('recognizes direct presentation text across supported writing systems', () => {
   const text = [
     "message.info('Повторить')",
@@ -42,15 +62,12 @@ test('recognizes direct presentation text across supported writing systems', () 
   ]);
 });
 
-test('requires a reviewed exception for Chinese-source text copied into another locale', () => {
+test('identical Chinese and Japanese labels need no registry', () => {
   const catalogues = {
     'zh-CN': { action: '保存' },
     'en-US': { action: 'Save' },
     'ja-JP': { action: '保存' },
   };
   const languages = Object.keys(catalogues);
-  assert.throws(() => validateCatalogues(catalogues, languages), /Unreviewed Chinese text: ja-JP\/action/);
-  assert.equal(validateCatalogues(catalogues, languages, {
-    languages: { 'ja-JP': { action: { value: '保存', reason: 'Common Japanese interface label.' } } },
-  }), 1);
+  assert.equal(validateCatalogues(catalogues, languages), 1);
 });

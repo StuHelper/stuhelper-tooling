@@ -1,6 +1,6 @@
 # StuHelper 工程工具
 
-更新日期：2026-12-09。
+更新日期：2026-12-15。
 
 供 StuHelper 各仓库复用的本地检查器、GitHub Actions 和 Lefthook 预设。模块清单、业务术语和部署配置由各自仓库维护。
 
@@ -18,15 +18,22 @@
 | --- | --- |
 | `repository` | 跟踪文件和未忽略新文件的 JSON/YAML 语法、受限路径、私钥头与脚本可执行权限 |
 | `contracts` | 生成文件头标记、`contracts/*.source.json` 的来源提交、版本与摘要，以及手动修改生成文件拦截 |
-| `docs [--glossary FILE]` | Markdown 格式、元信息、更新日期、场景与 ADR 编号、导航、本地与归档仓链接、统一业务术语 |
-| `i18n` | 按 `locale-policy.yaml` 核对语言、文字方向和默认时区，检查词典完整性、插值、复数分支，以及 Web/Admin（`.vue`/`.ts`）与微信小程序（`.wxml`/`.ts`）的未翻译硬编码文本 |
+| `docs [--glossary FILE]` | Markdown 格式、可选的 YAML 元数据、场景与 ADR 编号、导航、相对链接与锚点、归档仓链接和业务术语 |
+| `i18n` | 八语词典、RTL、默认时区、重复键、缺键与多键、插值、复数分支及 `.vue`、`.ts`、`.wxml` 的硬编码界面文案 |
 | `locale-policy [--write]` | 比对 YAML 与运行时 JSON 快照；传入 `--write` 从 YAML 生成 JSON |
-| `staged [--eslint] [--glossary FILE]` | 检查暂存区快照的文件安全、语法和 Git 权限，按改动文件联动文档、多语言与契约检查；加 `--eslint` 检查暂存的前端代码 |
+| `staged [--eslint] [--glossary FILE]` | 检查暂存文件的内容、语法、Git 权限、文档、界面文案和生成文件头。加 `--eslint` 检查暂存的前端代码 |
+| `standards --gates=LIST` | 逗号分隔的检查项。检查 SDK 使用方的契约目录和 SDK 核心代码对宿主环境的直接引用 |
 | `workflows` | 调用 `actionlint` 验证 GitHub 工作流语法 |
 
 检查默认只读，失败返回非零退出码。在 GitHub Actions 中会输出对应的文件和行号注解。文件安全检查同时覆盖符号链接。
 
-暂存区检查通过独立的 Git 索引快照读取内容，删除或重命名文档也会触发断链检查，未暂存的工作区改动保持不变。文档日期检查根据 Git 提交历史核对正文最近修改日期，浅克隆环境需先拉取完整历史。
+`staged` 从 Git 索引读取新增、复制、修改、重命名或类型变更的文件以及必要配置。未暂存的修改留在工作区。CI 运行全量检查，覆盖删除文件后的反向引用、跨文档锚点、站点导航、跨语言键集合和契约摘要。
+
+`docs` 校验 `updated` 的日期格式和有效性，允许 `TEMPLATE.md` 使用 `YYYY-MM-DD` 占位符，浅克隆即可运行。`i18n` 允许不同语言使用相同译文，无需登记。若保留 `same_text_exceptions`，该字段也须在 `locale-policy.yaml` 和 `locale-policy.json` 中保持一致。
+
+`sdk-domains` 禁止使用方维护本地 `contracts/` 目录。`sdk-internal` 调用 SDK 仓库安装的 ESLint，检查核心代码直接引用 `window`、`document` 和 `wx` 的情况，平台适配代码放在 `src/transport/`。
+
+`go-pgxpool`、`go-sqlc`、`go-outbox`、`go-etag`、`fe-query` 和原有 `--require-*` 参数保留供现有 Makefile 调用。各仓通过 golangci-lint v2、go vet、sqlc、PostgreSQL 行为测试和 ESLint 执行相应检查。
 
 前端仓库可用 `presets/lefthook-frontend.yml` 启用 `staged --eslint`，并通过 `@stuhelper/engineering-tools/presets/frontend-eslint` 检查 Vue 组件可访问名称、键盘操作、多语言文案及 JSON 重复键。
 

@@ -106,10 +106,12 @@ test('workflows subcommand enables -color only for TTY or GitHub Actions', t => 
   assert.deepEqual(fs.readFileSync(argsLog, 'utf8').trim().split('\n'), ['-color', '-format', '{{json .}}', '-shellcheck=', '-pyflakes=']);
 });
 
-test('node checks compare isolated generated files to the same base as documentation', () => {
-  for (const name of ['node-checks.yml', 'node-checks-private.yml']) {
-    const {env} = readWorkflow(name).jobs.check;
+test('docs need no history while reusable checks retain the contract base', () => {
+  const tooling = readWorkflow('test.yml').jobs.check;
+  assert.equal(tooling.steps[0].with['fetch-depth'], undefined);
+  for (const name of ['node-checks', 'go-checks', 'node-checks-private', 'go-checks-private']) {
+    const { env } = readWorkflow(name + '.yml').jobs.check;
     assert.ok(env.CONTRACT_BASE_REF);
-    assert.equal(env.CONTRACT_BASE_REF, env.DOCS_BASE_REF);
+    assert.equal(env.DOCS_BASE_REF, undefined);
   }
 });

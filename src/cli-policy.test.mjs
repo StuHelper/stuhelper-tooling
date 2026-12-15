@@ -64,3 +64,17 @@ test('sensitive text is never passed to diagnostic formatters that quote input',
   const errors = checkSource('fixture.json', header + '\nfixture payload');
   assert.deepEqual(errors, ['fixture.json: private key material']);
 });
+
+test('standards CLI accepts all legacy gates and requirement flags but rejects typos', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-standards-'));
+  t.after(() => fs.rmSync(root, { recursive: true }));
+  const cli = path.resolve('bin/stuhelper-check.mjs');
+  const run = (...args) => spawnSync(process.execPath, [cli, 'standards', ...args], { cwd: root, encoding: 'utf8' });
+  const result = run('--gates=go-pgxpool,go-sqlc,go-outbox,go-etag,fe-query,sdk-domains,sdk-internal',
+    '--require-l3-cache', '--require-outbox', '--require-outbox-relay');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /PASS: standards/);
+  const invalid = run('--gates=go-sqlc,typo');
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Unknown standard gate "typo"/);
+});

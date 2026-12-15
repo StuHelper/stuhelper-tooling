@@ -5,8 +5,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { parse as parseYaml } from 'yaml';
+import { parse as parseYaml, parseDocument } from 'yaml';
 import { fileURLToPath } from 'node:url';
+
+const requiredLocales = ['zh-CN', 'en-US', 'fr-FR', 'ru-RU', 'ja-JP', 'ko-KR', 'es-ES', 'ar-EG'];
+
+export function readCatalogue(file, label = file) {
+  const source = fs.readFileSync(file, 'utf8');
+  const data = JSON.parse(source);
+  // JSON.parse keeps only the last value. Check the original keys before flattening.
+  const duplicate = parseDocument(source).errors.find(error => error.code === 'DUPLICATE_KEY');
+  if (duplicate) throw new Error('Duplicate message in ' + label + ': ' + duplicate.message);
+  return data;
+}
 
 export function flatten(value, prefix = '', output = Object.create(null)) {
   assert(value && typeof value === 'object' && !Array.isArray(value), `Invalid catalogue: ${prefix}`);
@@ -20,39 +31,28 @@ export function flatten(value, prefix = '', output = Object.create(null)) {
 }
 const pluralOrder = ['zero', 'one', 'two', 'few', 'many', 'other'];
 const pluralForms = value => value.replace(/\{\s*(['"])\|\1\s*\}/g, '\0').split('|').map(form => form.replaceAll('\0', "{'|'}"));
-const placeholders = value => [...new Set([...value.replace(/\{\s*(['"])\|\1\s*\}/g, '').matchAll(/\{\s*([\w]+)\s*\}/g)].map(match => match[1]))].sort();
-const normalizeText = (value) => value?.normalize('NFC').trim().replace(/\s+/g, ' ');
-export function validateCatalogues(catalogues, languages, exceptions = {}) {
+const placeholders = value => [...value.matchAll(/\{\s*(\w+)\s*\}/g)].map(match => match[1]).sort();
+export function validateCatalogues(catalogues, languages) {
   assert.deepEqual(Object.keys(catalogues).sort(), [...languages].sort(), 'Locale catalogues must cover every configured language');
-  const pluralKeys = new Set(Object.values(catalogues).flatMap(catalogue => Object.entries(flatten(catalogue)).filter(([, value]) => pluralForms(value).length > 1).map(([key]) => key)));
-  const baseline = flatten(catalogues['zh-CN']);
-  const english = catalogues['en-US'] ? flatten(catalogues['en-US']) : {};
-  for (const allowed of [exceptions.shared ?? {}, ...Object.values(exceptions.languages ?? {})]) for (const [key, rule] of Object.entries(allowed)) {
-    assert(Object.hasOwn(english, key), `Unknown same-text exception: ${key}`);
-    assert(typeof rule.value === 'string' && rule.reason?.trim(), `Same-text exception needs a value and reason: ${key}`);
-  }
-  for (const language of languages) {
-    const entries = flatten(catalogues[language]);
+  const flat = Object.fromEntries(languages.map(language => [language, flatten(catalogues[language])]));
+  const pluralKeys = new Set(Object.values(flat).flatMap(entries =>
+    Object.keys(entries).filter(key => pluralForms(entries[key]).length > 1)));
+  const baseline = flat['zh-CN'];
+  for (const [language, entries] of Object.entries(flat)) {
     const missing = Object.keys(baseline).filter(key => !Object.hasOwn(entries, key)).sort();
     const extra = Object.keys(entries).filter(key => !Object.hasOwn(baseline, key)).sort();
     if (missing.length || extra.length) {
       const details = [missing.length ? `missing keys: [${missing.join(', ')}]` : '', extra.length ? `extra keys: [${extra.join(', ')}]` : ''].filter(Boolean).join('; ');
       throw new Error(`Missing or extra message in ${language} (${details})`);
     }
+    const supported = new Intl.PluralRules(language).resolvedOptions().pluralCategories;
+    const categories = pluralOrder.filter(category => supported.includes(category));
     for (const [key, value] of Object.entries(entries)) {
-      const original = language !== 'en-US' && normalizeText(value) === normalizeText(english[key]) ? 'English'
-        : language !== 'zh-CN' && normalizeText(value) === normalizeText(baseline[key]) ? 'Chinese'
-        : undefined;
-      if (original) {
-        const rule = exceptions.languages?.[language]?.[key] ?? exceptions.shared?.[key];
-        assert(rule?.value === value, `Unreviewed ${original} text: ${language}/${key}`);
-      }
       if (!pluralKeys.has(key)) {
         assert.deepEqual(placeholders(value), placeholders(baseline[key]), `Interpolation mismatch: ${language}/${key}`);
       } else {
         const baseVars = placeholders(baseline[key]);
         const baseSet = new Set(baseVars);
-        const categories = pluralOrder.filter(category => new Intl.PluralRules(language).resolvedOptions().pluralCategories.includes(category));
         const forms = pluralForms(value);
         assert.equal(forms.length, categories.length, `Plural categories incomplete: ${language}/${key}`);
         for (const [index, form] of forms.entries()) {
@@ -86,10 +86,17 @@ function mergeNamespace(target, messages, prefix) {
   }
 }
 
+export function rawTextErrors(file, text) {
+  const raw = findRawScriptText(text, { isVue: file.endsWith('.vue'), isWxml: file.endsWith('.wxml') });
+  return raw.map(({ line }) => file + ':' + line + ': User-facing text needs a locale key');
+}
+
 export function check(directory) {
   const policy = parseYaml(fs.readFileSync(path.join(directory, 'locale-policy.yaml'), 'utf8'));
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, 'locale-policy.json'), 'utf8')), policy, 'Generated locale-policy.json differs from locale-policy.yaml; regenerate it with stuhelper-check locale-policy --write');
+  const snapshot = JSON.parse(fs.readFileSync(path.join(directory, 'locale-policy.json'), 'utf8'));
+  assert.deepEqual(snapshot, policy, 'Generated locale-policy.json differs from locale-policy.yaml; regenerate it with stuhelper-check locale-policy --write');
   const languages = Object.keys(policy.languages);
+  for (const locale of requiredLocales) assert(languages.includes(locale), 'Missing required locale: ' + locale);
   assert.equal(policy.default, 'zh-CN');
   assert(typeof policy.default_time_zone === 'string' && policy.default_time_zone.trim(), 'Missing default time zone');
   new Intl.DateTimeFormat('en', { timeZone: policy.default_time_zone });
@@ -108,30 +115,30 @@ export function check(directory) {
         const folder = path.join(directory, location, language);
         for (const file of files(folder).filter(file => file.endsWith('.json'))) {
           const namespace = path.basename(file, '.json');
-          const messages = JSON.parse(fs.readFileSync(file, 'utf8'));
+          const messages = readCatalogue(file);
           const entries = flatten(messages, namespace);
           if (language === policy.default && location.startsWith('apps/')) appMessages += Object.keys(entries).length;
           catalogues[language][namespace] ??= Object.create(null);
           mergeNamespace(catalogues[language][namespace], messages, namespace);
         }
       }
-    } else catalogues[language] = JSON.parse(fs.readFileSync(path.join(directory, `src/locales/${language}.json`), 'utf8'));
+    } else catalogues[language] = readCatalogue(path.join(directory, 'src/locales', language + '.json'));
   }
-  const count = validateCatalogues(catalogues, languages, policy.same_text_exceptions?.[isAdmin ? 'admin' : 'web']);
+  const count = validateCatalogues(catalogues, languages);
   const known = flatten(catalogues[policy.default]);
   const namespaces = new Set(Object.keys(catalogues[policy.default]));
   const roots = legacyAdminWorkspace ? ['apps/web-antd/src', 'packages'] : ['src'];
   for (const file of roots.flatMap(root => files(path.join(directory, root)))) {
-    if (!/\.(vue|ts)$/.test(file) || /\.(test|spec|d|gen)\.ts$/.test(file)) continue;
+    if (!/\.(vue|ts|wxml)$/.test(file) || /\.(test|spec|d|gen)\.ts$/.test(file)) continue;
     const text = fs.readFileSync(file, 'utf8');
     const sharedPackage = legacyAdminWorkspace && path.relative(directory, file).startsWith('packages' + path.sep);
     if (sharedPackage
         && !/\bfrom\s*['"](?:@vben\/locales|vue-i18n)['"]/.test(text)) continue;
-    const keys = extractMessageKeys(text, { isVue: file.endsWith('.vue'), admin: isAdmin && !sharedPackage, namespaces });
+    const isWxml = file.endsWith('.wxml');
+    const keys = isWxml ? [] : extractMessageKeys(text, { isVue: file.endsWith('.vue'), admin: isAdmin && !sharedPackage, namespaces });
     for (const key of keys) assert(Object.hasOwn(known, key), `${path.relative(directory, file)}: Unknown message key: ${key}`);
-    const raw = findRawScriptText(text, { isVue: file.endsWith('.vue') });
-    assert(!raw.length, raw.map(({ line }) =>
-      `${path.relative(directory, file)}:${line}: User-facing text needs a locale key`).join('\n'));
+    const violations = rawTextErrors(path.relative(directory, file), text);
+    assert(!violations.length, violations.join('\n'));
   }
   for (const locale of languages) {
     assert(Intl.NumberFormat.supportedLocalesOf([locale]).length, `Number locale unavailable: ${locale}`);
@@ -139,7 +146,7 @@ export function check(directory) {
     assert(Intl.PluralRules.supportedLocalesOf([locale]).length, `Plural locale unavailable: ${locale}`);
   }
   const applicationCount = legacyAdminWorkspace ? appMessages : count;
-  console.log(`PASS: ${languages.length} locales; application ${applicationCount} messages, shared components ${count - applicationCount}; keys, interpolation, plural forms and reviewed same-text exceptions`);
+  console.log(`PASS: ${languages.length} locales; application ${applicationCount} messages, shared components ${count - applicationCount}; keys, interpolation and plural forms`);
   if (process.env.GITHUB_STEP_SUMMARY && path.resolve(directory) === process.cwd()) {
     const rows = languages.map(language => `| ${language} | ${applicationCount} | ${count - applicationCount} | 100% |`);
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
